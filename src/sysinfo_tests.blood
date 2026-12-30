@@ -1,0 +1,136 @@
+/// Unit tests for the `/proc` parsers and formatters in `sysinfo.blood`.
+namespace vitals
+
+const SAMPLE_STAT: str = "cpu  100 20 30 800 50 2 3 4 0 0\ncpu0 50 10 15 400 25 1 1 2 0 0\ncpu1 50 10 15 400 25 1 2 2 0 0\n"
+
+const SAMPLE_MEMINFO: str = "MemTotal:       16384000 kB\nMemFree:         1000000 kB\nMemAvailable:    4096000 kB\n"
+
+const SAMPLE_PROC_STAT: str = "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 100 0 0 0 10 20 0 0 20 0 3 0 500 1000000 250 18446744073709551615\n"
+
+test "parse_cpu_times sums first eight fields and idle includes iowait" {
+    let parsed = parse_cpu_times(SAMPLE_STAT)
+    let .Some(cpu) = parsed else { fail std.NotFound {} }
+    // 100+20+30+800+50+2+3+4 = 1009, idle = 800+50 = 850
+    assert cpu.total == 1009
+    assert cpu.idle == 850
+    assert parse_core_count(SAMPLE_STAT) == 2
+}
+
+test "parse_cpu_times rejects unrelated text" {
+    assert parse_cpu_times("not a stat file\n") is .None
+    assert parse_cpu_times("") is .None
+}
+
+test "parse_meminfo reads totals in KiB" {
+    let mem = parse_meminfo(SAMPLE_MEMINFO)
+    assert mem.total_kb == 16384000
+    assert mem.available_kb == 4096000
+}
+
+test "parse_proc_stat handles parentheses and spaces in comm" {
+    let parsed = parse_proc_stat(SAMPLE_PROC_STAT)
+    let .Some(p) = parsed else { fail std.NotFound {} }
+    assert p.pid == 1234
+    assert p.ppid == 1
+    assert p.utime == 10
+    assert p.stime == 20
+    assert p.threads == 3
+    assert p.starttime == 500
+    assert p.rss_pages == 250
+    assert parse_proc_state(SAMPLE_PROC_STAT) == "S"
+}
+
+test "parse_load keeps three fields and parse_uptime reads seconds" {
+    assert parse_load("0.42 0.35 0.28 1/456 999\n") == "0.42 0.35 0.28"
+    assert parse_uptime("12345.67 23456.78\n") == 12345
+}
+
+test "formatters produce compact units" {
+    assert fmt_gib(16_384_000) == "15.6"
+}
+
+test "sample reads the live /proc filesystem" {
+    provide { std.sys.Host } {
+        let s = Sampler.new()
+        let first = sample(mut s)
+        assert first.cores > 0
+        assert first.mem_total_kb > 0
+        assert first.mem_used_kb <= first.mem_total_kb
+        assert first.procs.len() > 0
+        assert first.disk_pct <= 100
+        assert first.disks.len() > 0
+        assert first.cpu_model.len() > 0
+        assert first.handles > 0
+        assert first.core_pcts.len() > 0
+        let second = sample(mut s)
+        assert second.procs.len() > 0
+        assert second.disk_pct <= 100
+        assert second.disks.len() == first.disks.len()
+        assert second.core_pcts.len() == first.core_pcts.len()
+    }
+}
+
+
+test "parse_nvidia_smi reads GPU metrics and core times capture cpuN lines" {
+    let g = parse_nvidia_smi("NVIDIA GeForce RTX 3060, 59, 29, 17, 978, 12288, 427, 810, 22.59, P5, 0, 0\n")
+    assert g.len() == 1
+    assert g[0].name == "NVIDIA GeForce RTX 3060"
+    assert g[0].temp_c == 59 && g[0].util_pct == 29 && g[0].mem_util_pct == 17
+    assert g[0].mem_used_mb == 978 && g[0].mem_total_mb == 12288
+    assert g[0].clock_mhz == 427 && g[0].mem_clock_mhz == 810
+    assert g[0].power_tenths == 225 && g[0].pstate == "P5"
+    let cores = parse_core_times("cpu  100 20 30 800 50 2 3 4 0 0\ncpu0 50 10 15 400 25 1 1 2 0 0\ncpu1 50 10 15 400 25 1 2 2 0 0\n")
+    assert cores.len() == 2 && cores[0].total == 504 && cores[1].idle == 425
+}
+
+test "parse_uptime_ms keeps hundredths and parse_proc_io sums byte counters" {
+    assert parse_uptime_ms("12345.67 23456.78\n") == 12345670
+    assert parse_uptime_ms("9.5 100.0\n") == 9500
+    assert parse_proc_io("rchar: 999\nread_bytes: 100\nwrite_bytes: 50\n") == 150
+}
+
+test "diskstats parser sums whole devices only and app detection checks display env" {
+    let text = "   8       0 sda 0 0 0 0 0 0 0 0 0 120 500 0 0 0 0 0 0\n   8       1 sda1 0 0 0 0 0 0 0 0 0 999 500 0 0 0 0 0 0\n   7       0 loop0 0 0 0 0 0 0 0 0 0 888 0 0 0 0 0 0 0\n 259       0 nvme0n1 0 0 0 0 0 0 0 0 0 45 0 0 0 0 0 0 0\n"
+    assert parse_disk_io_ms(text) == 165
+    assert parse_proc_graphics_maps("7f00-7f10 r-xp 00000000 08:01 /usr/lib/libwayland-client.so.0\n")
+    assert parse_proc_graphics_maps("7f00-7f10 r-xp 00000000 08:01 /usr/lib/libgtk-3.so.0\n")
+    assert !parse_proc_graphics_maps("7f00-7f10 r-xp 00000000 08:01 /usr/lib/libc.so.6\n")
+}
+
+test "desktop entries resolve presentable app names and fall back when unmatched" {
+    let entries = Vec.with_capacity<DesktopEntry>(2)
+    let discord = parse_desktop_entry("discord.desktop", "[Desktop Entry]\nType=Application\nName=Discord\nExec=/usr/bin/discord --url -- %u\nStartupWMClass=discord\n")
+    let .Some(d) = discord else { fail std.NotFound {} }
+    entries.push(d)
+    let local = parse_desktop_entry("localsend.desktop", "[Desktop Entry]\nName=LocalSend\\sApp\nExec=localsend\n")
+    let .Some(l) = local else { fail std.NotFound {} }
+    entries.push(l)
+    assert resolve_desktop_app(entries, "Discord", "/home/x/.config/discord/Discord --url --") == "Discord"
+    assert resolve_desktop_app(entries, "localsend_app", "/usr/lib/localsend/localsend_app --hidden") == "LocalSend App"
+    assert resolve_desktop_app(entries, "mystery", "/usr/bin/mystery") == ""
+}
+
+test "desktop entries skip hidden or non-application entries" {
+    let hidden = parse_desktop_entry("x.desktop", "[Desktop Entry]\nName=Hidden\nNoDisplay=true\nExec=x\n")
+    assert hidden is .None
+    let action_only = parse_desktop_entry("y.desktop", "[Desktop Entry]\nName=Thing\nExec=thing\n[Desktop Action New]\nName=New Window\n")
+    let .Some(y) = action_only else { fail std.NotFound {} }
+    assert y.name == "Thing"
+}
+
+test "Windows-style formatters" {
+    assert fmt_mem_mb(1_856_000) == "1,812.5 MB"
+    assert fmt_mem_mb(1024) == "1.0 MB"
+    assert fmt_disk_rate(0) == "0 MB/s"
+    assert fmt_disk_rate(250) == "0.2 MB/s"
+    assert fmt_cpu_pct(0) == "0%"
+    assert fmt_cpu_pct(155) == "15.5%"
+    assert fmt_ghz(1260) == "1.26 GHz"
+    assert fmt_uptime_clock(12669) == "0:03:31:09"
+    assert fmt_kbps(0) == "0 Kbps"
+    assert fmt_kbps(8) == "8.0 Kbps"
+    assert fmt_kbps(1250) == "1.2 Mbps"
+    assert fmt_gpu_gib(1506) == "1.47 GiB"
+    assert fmt_watts(295) == "29.5 W"
+    assert fmt_mhz(487) == "487 MHz"
+}

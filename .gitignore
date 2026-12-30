@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/vitals
+vendor/ui/.toolchain/
+
+/README.full.md

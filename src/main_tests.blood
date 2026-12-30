@@ -1,0 +1,397 @@
+/// Tests for grouping, message handling, and headless GUI rendering in `main.blood`.
+namespace vitals
+
+priv fn test_proc(pid: u64, name: str, command: str, is_app: bool, cpu: u64, rss: u64, disk: u64, threads: u64, state: str) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        ppid: 1,
+        name: name.clone(),
+        command: command.clone(),
+        state: state.clone(),
+        cpu_tenths: cpu,
+        rss_kb: rss,
+        mem_tenths: 12,
+        threads,
+        disk_kbps: disk,
+        is_app,
+        app_name: "",
+    }
+}
+
+priv fn test_snapshot() -> Snapshot {
+    let procs = Vec.with_capacity<ProcessInfo>(5)
+    procs.push(test_proc(300, "alpha", "/usr/bin/alpha --serve", true, 123, 20480, 200, 4, "sleep"))
+    procs.push(test_proc(301, "alpha", "/usr/bin/alpha --worker", true, 50, 1024, 100, 2, "sleep"))
+    procs.push(test_proc(100, "beta", "/usr/bin/beta", true, 500, 10240, 0, 8, "running"))
+    procs.push(test_proc(200, "gamma", "/opt/gamma --watch", false, 50, 40960, 500, 2, "idle"))
+    procs.push(test_proc(400, "delta", "/usr/bin/delta", false, 0, 4096, 0, 1, "stopped"))
+    procs.push(test_proc(401, "delta", "/usr/bin/delta", false, 0, 1024, 0, 1, "stopped"))
+    let disks = Vec.with_capacity<DiskStat>(2)
+    disks.push(DiskStat { name: "sda", model: "Test HDD", is_ssd: false, size_kb: 1_000_000, pct: 12, read_kbps: 100, write_kbps: 50 })
+    disks.push(DiskStat { name: "nvme0n1", model: "Test SSD", is_ssd: true, size_kb: 500_000, pct: 0, read_kbps: 0, write_kbps: 0 })
+    let nets = Vec.with_capacity<NetStat>(2)
+    nets.push(NetStat { name: "enp37s0", is_wifi: false, rx_kbps: 120, tx_kbps: 40 })
+    nets.push(NetStat { name: "wlp39s0", is_wifi: true, rx_kbps: 0, tx_kbps: 0 })
+    let gpus = Vec.with_capacity<GpuStat>(1)
+    gpus.push(GpuStat {
+        index: 0,
+        name: "NVIDIA Test GPU",
+        temp_c: 58,
+        util_pct: 23,
+        mem_util_pct: 12,
+        mem_used_mb: 1506,
+        mem_total_mb: 12288,
+        clock_mhz: 487,
+        mem_clock_mhz: 810,
+        power_tenths: 295,
+        pstate: "P5",
+        enc_pct: 0,
+        dec_pct: 0,
+    })
+    let core_pcts = Vec.with_capacity<u64>(8)
+    for i in 0..8u64 { core_pcts.push(i * 3) }
+    Snapshot {
+        cpu_pct: 23,
+        cores: 8,
+        mem_total_kb: 16_384_000,
+        mem_used_kb: 5_242_880,
+        load: "0.42 0.35 0.28",
+        uptime_secs: 3661,
+        disk_pct: 51,
+        cpu_model: "AMD Test CPU @ 3.40GHz",
+        base_speed: "3.40 GHz",
+        cur_mhz: 1260,
+        sockets: 1,
+        physical_cores: 4,
+        virtualization: "Enabled",
+        l1_cache: "256 KB",
+        l2_cache: "1.0 MB",
+        l3_cache: "6.0 MB",
+        handles: 123456,
+        cpu_temp_c: 33,
+        cpu_power_tenths: 0,
+        core_pcts,
+        gpus,
+        disks,
+        nets,
+        procs,
+    }
+}
+
+priv fn test_state() -> AppState {
+    let snap = test_snapshot()
+    let groups = build_groups(snap, .Name, false, "")
+    let cpu_history = Vec.with_capacity<f32>(MAX_HISTORY)
+    cpu_history.push(20.0)
+    cpu_history.push(23.0)
+    let mem_history = Vec.with_capacity<f32>(MAX_HISTORY)
+    mem_history.push(32.0)
+    let state = AppState {
+        snapshot: snap,
+        sampler: Sampler.new(),
+        groups,
+        selected_key: "",
+        sort: .Name,
+        desc: false,
+        filter: "",
+        filter_open: false,
+        tab: .Processes,
+        cpu_history,
+        mem_history,
+        disk_histories: [],
+        net_histories: [],
+        core_histories: [],
+        gpu_histories: [],
+        perf_selected: .Cpu,
+        cpu_logical_view: false,
+        sidebar_open: false,
+        hover_tip: .None,
+        visible_tip: .None,
+        expanded_apps: [],
+        confirm_key: "",
+        confirm_name: "",
+        message: "",
+    }
+    sync_resource_histories(mut state)
+    state
+}
+
+priv fn test_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    update(mut s, move msg, mut cmds)
+    cmds
+}
+
+test "build_groups aggregates by name, splits apps/background, sorts, and filters" {
+    let snap = test_snapshot()
+    let groups = build_groups(snap, .Name, false, "")
+    assert groups.len() == 5
+    assert groups[0].name == "alpha" && groups[0].is_app && groups[0].count == 2
+    assert groups[0].cpu_tenths == 173 && groups[0].rss_kb == 21504 && groups[0].disk_kbps == 300
+    assert groups[0].pids.len() == 2 && groups[0].members.len() == 2
+    assert groups[1].name == "beta" && groups[1].is_app
+    assert groups[2].name == "delta" && !groups[2].is_app
+    assert groups[3].name == "delta" && !groups[3].is_app
+    assert groups[4].name == "gamma" && !groups[4].is_app
+    assert count_groups(groups, true) == 2 && count_groups(groups, false) == 3
+
+    let by_cpu = build_groups(snap, .Cpu, true, "")
+    assert by_cpu[0].name == "beta" && by_cpu[1].name == "alpha"
+    assert by_cpu[2].name == "gamma" && by_cpu[3].name == "delta" && by_cpu[4].name == "delta"
+
+    let by_mem = build_groups(snap, .Mem, true, "")
+    assert by_mem[0].name == "alpha" && by_mem[1].name == "beta"
+
+    let by_disk = build_groups(snap, .Disk, true, "")
+    assert by_disk[0].name == "alpha" && by_disk[2].name == "gamma"
+
+    let filtered = build_groups(snap, .Name, false, "ALPHA")
+    assert filtered.len() == 1 && filtered[0].name == "alpha"
+    let by_cmd = build_groups(snap, .Name, false, "/opt/gamma")
+    assert by_cmd.len() == 1 && by_cmd[0].name == "gamma"
+    let by_pid = build_groups(snap, .Name, false, "301")
+    assert by_pid.len() == 1 && by_pid[0].name == "alpha"
+    assert build_groups(snap, .Name, false, "no-such-proc").len() == 0
+}
+
+test "desktop app names display first and fall back to process comm" {
+    let snap = test_snapshot()
+    snap.procs[0].app_name = "Alpha Suite"
+    snap.procs[1].app_name = "Alpha Suite"
+    snap.procs[3].app_name = "Gamma Tool"
+    let groups = build_groups(snap, .Name, false, "")
+    assert groups.len() == 5
+    assert groups[0].name == "Alpha Suite" && groups[0].key == "a-alpha" && groups[0].count == 2
+    let saw_gamma = false
+    let saw_beta = false
+    for g in groups {
+        if g.key == "p-200" && g.name == "Gamma Tool" { saw_gamma = true }
+        if g.key == "a-beta" && g.name == "beta" { saw_beta = true }
+    }
+    assert saw_gamma && saw_beta
+    let named = build_groups(snap, .Name, false, "alpha suite")
+    assert named.len() == 1 && named[0].count == 2
+    let tool = build_groups(snap, .Name, false, "gamma tool")
+    assert tool.len() == 1 && tool[0].name == "Gamma Tool"
+}
+
+test "update handles selection, sorting, filtering, tabs, and the end-task dialog" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        let cmds = ui.Cmds.new<Msg>()
+
+        update(mut s, .Select { key: "a-alpha" }, mut cmds)
+        assert s.selected_key == "a-alpha"
+        update(mut s, .RequestEndTask, mut cmds)
+        assert s.confirm_key == "a-alpha" && s.confirm_name == "alpha"
+        update(mut s, .CancelEndTask, mut cmds)
+        assert s.confirm_key == "" && s.confirm_name == ""
+
+        update(mut s, .Select { key: "a-beta" }, mut cmds)
+        update(mut s, .SortBy(.Cpu), mut cmds)
+        assert s.sort is .Cpu && s.desc
+        assert s.groups[0].name == "beta"
+        update(mut s, .SortBy(.Cpu), mut cmds)
+        assert !s.desc
+        assert s.groups[0].name == "alpha"
+
+        update(mut s, .FilterChanged { text: "ALPHA" }, mut cmds)
+        assert s.filter == "ALPHA" && s.groups.len() == 1 && s.groups[0].name == "alpha"
+        assert s.selected_key == ""
+        update(mut s, .ClearFilter, mut cmds)
+        assert s.filter == "" && s.groups.len() == 5
+
+        update(mut s, .ToggleFilter, mut cmds)
+        assert s.filter_open
+        update(mut s, .SetTab(.Performance), mut cmds)
+        assert s.tab is .Performance
+        update(mut s, .SelectResource(.Memory), mut cmds)
+        assert s.perf_selected is .Memory
+        update(mut s, .SelectResource(.Gpu(0)), mut cmds)
+        assert s.perf_selected is .Gpu(0)
+        update(mut s, .ToggleCpuLogical, mut cmds)
+        assert s.cpu_logical_view
+        update(mut s, .ToggleCpuLogical, mut cmds)
+        assert !s.cpu_logical_view
+        update(mut s, .SelectResource(.Disk(1)), mut cmds)
+        assert s.perf_selected is .Disk(1)
+        update(mut s, .SelectResource(.Net(0)), mut cmds)
+        assert s.perf_selected is .Net(0)
+        update(mut s, .SetTab(.AppHistory), mut cmds)
+        assert s.tab is .AppHistory
+        update(mut s, .SetTab(.Processes), mut cmds)
+
+        update(mut s, .RequestEndTask, mut cmds)
+        assert s.message == "Select a process first"
+        update(mut s, .RunNewTask, mut cmds)
+        assert s.message.len() > 0
+    }
+}
+
+test "refresh appends bounded history" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        let cmds = ui.Cmds.new<Msg>()
+        let before_cpu = s.cpu_history.len()
+        update(mut s, .Refresh, mut cmds)
+        assert s.cpu_history.len() == before_cpu + 1
+        assert s.mem_history.len() >= 2
+        assert s.groups.len() > 0
+        assert s.message == "Refreshed"
+    }
+}
+
+test "draw renders both tabs and navigation, row selection, and end-task dialog headlessly" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        let w = ui.Scene.open<Msg>(2048u64, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.node_count() > 20
+        assert w.a11y_count() > 5
+
+        let nav = ui.key("root").child("shell").child("body").child("sidebar").child("nav-performance")
+        assert w.rect_of(nav) is .Some(_)
+        w.input_with(mut s, .Activate { id: nav }, draw, test_on)
+        assert s.tab is .Performance
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-detail")) is .Some(_)
+        assert w.rect_of(ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-resources").child("res-scroll").child("res-memory")) is .Some(_)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-resources").child("res-scroll").child("res-memory") }, draw, test_on)
+        assert s.perf_selected is .Memory
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-resources").child("res-scroll").child("res-disk-0") }, draw, test_on)
+        assert s.perf_selected is .Disk(0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-resources").child("res-scroll").child("res-net-0") }, draw, test_on)
+        assert s.perf_selected is .Net(0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-resources").child("res-scroll").child("res-gpu-0") }, draw, test_on)
+        assert s.perf_selected is .Gpu(0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-resources").child("res-scroll").child("res-cpu") }, draw, test_on)
+        assert s.perf_selected is .Cpu
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-detail").child("perf-detail-scroll").child("perf-title-row").child("cpu-mode-toggle") }, draw, test_on)
+        assert s.cpu_logical_view
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(ui.key("root").child("shell").child("body").child("content").child("performance").child("perf-body").child("perf-detail").child("perf-detail-scroll").child("core-scroll")) is .Some(_)
+
+        let navp = ui.key("root").child("shell").child("body").child("sidebar").child("nav-processes")
+        w.input_with(mut s, .Activate { id: navp }, draw, test_on)
+        assert s.tab is .Processes
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let row = ui.key("root").child("shell").child("body").child("content").child("processes").child("proc-scroll").child("grp-a-alpha")
+        assert w.rect_of(row) is .Some(_)
+        w.input_with(mut s, .Activate { id: row }, draw, test_on)
+        assert s.selected_key == "a-alpha"
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let end = ui.key("root").child("shell").child("body").child("content").child("processes").child("toolbar").child("end-task")
+        w.input_with(mut s, .Activate { id: end }, draw, test_on)
+        assert s.confirm_key == "a-alpha" && s.confirm_name == "alpha"
+
+        let before = w.node_count()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.node_count() > before
+    }
+}
+
+test "sidebar defaults to icons, expands, and shows a delayed hover toast" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        assert !s.sidebar_open
+        let cmds = ui.Cmds.new<Msg>()
+        let w = ui.Scene.open<Msg>(2048u64, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Move { x: 28.0, y: 116.0 }, draw, test_on)
+        assert s.hover_tip is .Tab(.Performance)
+        update(mut s, .NavLeave(.Tab(.Performance)), mut cmds)
+
+        update(mut s, .NavHover(.Tab(.Performance)), mut cmds)
+        assert s.hover_tip is .Tab(.Performance) && s.visible_tip is .None
+        update(mut s, .NavTipShow(.Tab(.Performance)), mut cmds)
+        assert s.visible_tip is .Tab(.Performance)
+
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(ui.key("root").child("nav-toast-layer").child("nav-toast")) is .Some(_)
+
+        update(mut s, .NavLeave(.Tab(.Performance)), mut cmds)
+        assert s.hover_tip is .None && s.visible_tip is .None
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(ui.key("root").child("nav-toast-layer").child("nav-toast")) is .None
+
+        update(mut s, .ToggleSidebar, mut cmds)
+        assert s.sidebar_open
+        update(mut s, .NavHover(.Tab(.Performance)), mut cmds)
+        update(mut s, .NavTipShow(.Tab(.Performance)), mut cmds)
+        assert s.visible_tip is .None
+        update(mut s, .NavHover(.Toggle), mut cmds)
+        update(mut s, .NavTipShow(.Toggle), mut cmds)
+        assert s.visible_tip is .Toggle
+    }
+}
+
+test "app arrows expand individual processes and single apps have no arrow" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        let w = ui.Scene.open<Msg>(2048u64, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let base = ui.key("root").child("shell").child("body").child("content").child("processes").child("proc-scroll")
+        // alpha has 2 processes -> arrow exists; beta has 1 -> no arrow.
+        assert w.rect_of(base.child("grp-a-alpha").child("name-cell").child("expand")) is .Some(_)
+        assert w.rect_of(base.child("grp-a-beta").child("name-cell").child("expand")) is .None
+        w.input_with(mut s, .Activate { id: base.child("grp-a-alpha").child("name-cell").child("expand") }, draw, test_on)
+        assert is_expanded(s, "a-alpha")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(base.child("sub-a-alpha-300")) is .Some(_)
+        assert w.rect_of(base.child("sub-a-alpha-301")) is .Some(_)
+        w.input_with(mut s, .Activate { id: base.child("grp-a-alpha").child("name-cell").child("expand") }, draw, test_on)
+        assert !is_expanded(s, "a-alpha")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(base.child("sub-a-alpha-300")) is .None
+    }
+}
+
+test "layout lint is clean at default and minimum window sizes" {
+    provide { std.sys.Host } {
+        let sizes = Vec.with_capacity<(f32, f32)>(2)
+        sizes.push((1180.0, 760.0))
+        sizes.push((900.0, 620.0))
+        for size in sizes {
+            let s = test_state()
+            let w = ui.Scene.open<Msg>(2048u64, size.0, size.1)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert ui.lint_layout(w, ui.LayoutLintConfig {}).len() == 0
+            s.tab = .Performance
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert ui.lint_layout(w, ui.LayoutLintConfig {}).len() == 0
+            s.perf_selected = .Gpu(0)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert ui.lint_layout(w, ui.LayoutLintConfig {}).len() == 0
+            s.perf_selected = .Cpu
+            s.cpu_logical_view = true
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert ui.lint_layout(w, ui.LayoutLintConfig {}).len() == 0
+            s.sidebar_open = true
+            s.cpu_logical_view = false
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert ui.lint_layout(w, ui.LayoutLintConfig {}).len() == 0
+            s.tab = .Processes
+            s.expanded_apps.push("a-alpha")
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert ui.lint_layout(w, ui.LayoutLintConfig {}).len() == 0
+        }
+    }
+}

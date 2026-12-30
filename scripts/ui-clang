@@ -1,0 +1,16 @@
+#!/bin/sh
+# Compiler wrapper for pkg/ui native builds. Blood confines native compilation of a
+# dependency to its package root, so the Clang resource headers and wgpu-native headers/lib
+# live inside the vendored ui package at vendor/ui/.toolchain (created by
+# scripts/setup-ui-toolchain.sh).
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+tc="$here/../vendor/ui/.toolchain"
+export LD_LIBRARY_PATH="$HOME/.local/clang/usr/lib:${LD_LIBRARY_PATH:-}"
+clang_bin="${BLOOD_CLANG:-$HOME/.local/clang/usr/bin/clang}"
+exec "$clang_bin" \
+  -resource-dir "$tc/clang-resource" \
+  -DUI_LINUX_HAS_WGPU=1 \
+  -I"$tc/wgpu/include" \
+  -L"$tc/wgpu/lib" \
+  -Wl,-rpath,"$tc/wgpu/lib" \
+  "$@"

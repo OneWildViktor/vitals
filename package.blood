@@ -1,0 +1,11 @@
+Package {
+    name: "vitals"
+    version: "0.1.0"
+    entry: "vitals.main"
+    src: "src"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

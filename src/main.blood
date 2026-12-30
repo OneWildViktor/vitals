@@ -1,0 +1,1681 @@
+/// Vitals: a Windows 11 Task Manager-style desktop app for Linux, built on `pkg/ui`.
+///
+/// `sysinfo.blood` owns `/proc` sampling; this file owns state, messages, grouping, and the
+/// Processes, Performance, and placeholder views.
+namespace vitals
+
+priv const SIDEBAR_W: f32 = 240.0
+priv const SIDEBAR_COLLAPSED_W: f32 = 56.0
+priv const RES_PANE_W: f32 = 204.0
+priv const MAX_HISTORY: u64 = 60
+
+priv const W_STATUS: f32 = 88.0
+priv const W_CPU: f32 = 98.0
+priv const W_MEM: f32 = 106.0
+priv const W_DISK: f32 = 94.0
+priv const W_NET: f32 = 86.0
+
+@derive(Copy, Eq)
+enum Tab {
+    Processes
+    Performance
+    AppHistory
+    StartupApps
+    Users
+    Details
+    Services
+    Settings
+}
+
+@derive(Copy, Eq)
+enum SortKey {
+    Name
+    Cpu
+    Mem
+    Disk
+    Network
+}
+
+@derive(Copy, Eq)
+enum SidebarTip {
+    None
+    Toggle
+    Tab(Tab)
+}
+
+@derive(Copy, Eq)
+enum ResourceKind {
+    Cpu
+    Memory
+    Gpu(u64)
+    Disk(u64)
+    Net(u64)
+}
+
+@derive(Eq)
+enum Msg {
+    Tick
+    Refresh
+    SetTab(Tab)
+    Select { key: str }
+    ToggleExpand { key: str }
+    SortBy(SortKey)
+    FilterChanged { text: str }
+    ClearFilter
+    ToggleFilter
+    RequestEndTask
+    ConfirmEndTask
+    CancelEndTask
+    RunNewTask
+    EfficiencyMode
+    ViewMenu
+    Minimize
+    ToggleFullscreen
+    Quit
+    SelectResource(ResourceKind)
+    ToggleCpuLogical
+    ToggleSidebar
+    NavHover(SidebarTip)
+    NavLeave(SidebarTip)
+    NavTipShow(SidebarTip)
+    FewerDetails
+    OpenResourceMonitor
+}
+
+@derive(Copy, Eq)
+enum Win {
+    Main
+}
+
+/// One grouped row: all processes sharing a comm name, aggregated for the Processes table.
+struct ProcGroup {
+    key: str
+    name: str
+    is_app: bool
+    count: u64
+    cpu_tenths: u64
+    rss_kb: u64
+    disk_kbps: u64
+    threads: u64
+    state: str
+    pids: Vec<u64>
+    members: Vec<ProcessInfo>
+}
+
+struct AppState {
+    snapshot: Snapshot
+    sampler: Sampler
+    groups: Vec<ProcGroup>
+    selected_key: str
+    sort: SortKey
+    desc: bool
+    filter: str
+    filter_open: bool
+    tab: Tab
+    cpu_history: Vec<f32>
+    mem_history: Vec<f32>
+    disk_histories: Vec<Vec<f32>>
+    net_histories: Vec<Vec<f32>>
+    core_histories: Vec<Vec<f32>>
+    gpu_histories: Vec<Vec<f32>>
+    perf_selected: ResourceKind
+    cpu_logical_view: bool
+    sidebar_open: bool
+    hover_tip: SidebarTip
+    visible_tip: SidebarTip
+    expanded_apps: Vec<str>
+    confirm_key: str
+    confirm_name: str
+    message: str
+}
+
+// ---------------------------------------------------------------- light Windows 11 palette
+
+priv fn c_sidebar() -> ui.Color { ui.Color.from_rgb(0xf3f3f3u32, 1.0) }
+priv fn c_bg() -> ui.Color { ui.Color.from_rgb(0xffffffffu32, 1.0) }
+priv fn c_card() -> ui.Color { ui.Color.from_rgb(0xffffffffu32, 1.0) }
+priv fn c_card_alt() -> ui.Color { ui.Color.from_rgb(0xfafafau32, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.from_rgb(0xe5e5e5u32, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.from_rgb(0x1a1a1au32, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x5f6368u32, 1.0) }
+priv fn c_disabled() -> ui.Color { ui.Color.from_rgb(0xa6a6a6u32, 1.0) }
+priv fn c_accent() -> ui.Color { ui.Color.from_rgb(0x0067c0u32, 1.0) }
+priv fn c_mem_ink() -> ui.Color { ui.Color.from_rgb(0x8b5cf6u32, 1.0) }
+priv fn c_danger() -> ui.Color { ui.Color.from_rgb(0xc42b1cu32, 1.0) }
+priv fn c_hover() -> ui.Color { ui.Color.from_rgb(0x000000u32, 0.06) }
+priv fn c_nav_active() -> ui.Color { ui.Color.from_rgb(0xe6e6e6u32, 1.0) }
+priv fn c_selected() -> ui.Color { ui.Color.from_rgb(0xdfeefbu32, 1.0) }
+priv fn c_selected_hover() -> ui.Color { ui.Color.from_rgb(0xd3e7f9u32, 1.0) }
+priv fn c_graph_border() -> ui.Color { ui.Color.from_rgb(0xe5e5e5u32, 1.0) }
+priv fn c_graph_grid() -> ui.Color { ui.Color.from_rgb(0xeeeeeeu32, 1.0) }
+priv fn c_graph_blue() -> ui.Color { ui.Color.from_rgb(0x0067c0u32, 1.0) }
+priv fn c_disk_green() -> ui.Color { ui.Color.from_rgb(0x1a8f3cu32, 1.0) }
+priv fn c_net_orange() -> ui.Color { ui.Color.from_rgb(0xc06a00u32, 1.0) }
+priv fn c_gpu_ink() -> ui.Color { ui.Color.from_rgb(0x008c95u32, 1.0) }
+
+// ---------------------------------------------------------------- grouping model
+
+priv fn mem_percent(snap: Snapshot) -> f32 {
+    if snap.mem_total_kb == 0 { return 0.0 }
+    snap.mem_used_kb.to_f32() * 100.0 / snap.mem_total_kb.to_f32()
+}
+
+priv fn default_desc(key: SortKey) -> bool {
+    match key {
+        .Name => false
+        .Cpu | .Mem | .Disk | .Network => true
+    }
+}
+
+priv fn sort_label(key: SortKey) -> str {
+    match key {
+        .Name => "Name"
+        .Cpu => "CPU"
+        .Mem => "Memory"
+        .Disk => "Disk"
+        .Network => "Network"
+    }
+}
+
+priv fn compare_in_category(a: ProcGroup, b: ProcGroup, key: SortKey) -> std.Ordering {
+    let primary = match key {
+        .Name => a.name.cmp(b.name)
+        .Cpu => a.cpu_tenths.cmp(b.cpu_tenths)
+        .Mem => a.rss_kb.cmp(b.rss_kb)
+        .Disk => a.disk_kbps.cmp(b.disk_kbps)
+        .Network => a.name.cmp(b.name)
+    }
+    match primary {
+        .Equal => a.name.cmp(b.name)
+        other => other
+    }
+}
+
+priv fn display_name(p: ProcessInfo) -> str {
+    if p.app_name.is_empty() { p.name.clone() } else { p.app_name.clone() }
+}
+
+priv fn proc_matches(p: ProcessInfo, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if std.text.lower(p.name).contains(needle) { return true }
+    if !p.app_name.is_empty() && std.text.lower(p.app_name).contains(needle) { return true }
+    if std.text.lower(p.command).contains(needle) { return true }
+    let pid_text = "${p.pid}"
+    pid_text.contains(needle)
+}
+
+/// Filters, groups Apps by process comm, keeps Background processes individual, and sorts
+/// within each section. Rows show the resolved `.desktop` Name when available.
+pub fn build_groups(snap: Snapshot, key: SortKey, desc: bool, filter: str) -> Vec<ProcGroup> {
+    let needle = std.text.lower(filter)
+    let apps = Vec.with_capacity<ProcGroup>(16)
+    let bg = Vec.with_capacity<ProcGroup>(256)
+    for p in snap.procs {
+        if !proc_matches(p, needle) { continue }
+        let shown = display_name(p)
+        if p.is_app {
+            let group_key = "a-${p.name}"
+            let gi = 0u64
+            let found = false
+            while gi < apps.len() {
+                if apps[gi].key == group_key {
+                    found = true
+                    break
+                }
+                gi += 1
+            }
+            if found {
+                apps[gi].count += 1
+                apps[gi].cpu_tenths += p.cpu_tenths
+                apps[gi].rss_kb += p.rss_kb
+                apps[gi].disk_kbps += p.disk_kbps
+                apps[gi].threads += p.threads
+                apps[gi].pids.push(p.pid)
+                apps[gi].members.push(p.clone())
+            } else {
+                let pids = Vec.with_capacity<u64>(2)
+                pids.push(p.pid)
+                let members = Vec.with_capacity<ProcessInfo>(2)
+                members.push(p.clone())
+                apps.push(ProcGroup {
+                    key: group_key,
+                    name: shown,
+                    is_app: true,
+                    count: 1,
+                    cpu_tenths: p.cpu_tenths,
+                    rss_kb: p.rss_kb,
+                    disk_kbps: p.disk_kbps,
+                    threads: p.threads,
+                    state: p.state.clone(),
+                    pids,
+                    members,
+                })
+            }
+        } else {
+            let pids = Vec.with_capacity<u64>(1)
+            pids.push(p.pid)
+            bg.push(ProcGroup {
+                key: "p-${p.pid}",
+                name: shown,
+                is_app: false,
+                count: 1,
+                cpu_tenths: p.cpu_tenths,
+                rss_kb: p.rss_kb,
+                disk_kbps: p.disk_kbps,
+                threads: p.threads,
+                state: p.state.clone(),
+                pids,
+                members: [],
+            })
+        }
+    }
+    apps.sort_by { a, b =>
+        if desc { compare_in_category(b, a, key) } else { compare_in_category(a, b, key) }
+    }
+    bg.sort_by { a, b =>
+        if desc { compare_in_category(b, a, key) } else { compare_in_category(a, b, key) }
+    }
+    let out = Vec.with_capacity<ProcGroup>(apps.len() + bg.len())
+    for g in move apps { out.push(g) }
+    for g in move bg { out.push(g) }
+    out
+}
+
+priv fn count_groups(groups: Vec<ProcGroup>, want_app: bool) -> u64 {
+    let n = 0u64
+    for g in groups {
+        if g.is_app == want_app { n += 1 }
+    }
+    n
+}
+
+priv fn ensure_selected(mut s: AppState) {
+    if s.selected_key.is_empty() { return }
+    for g in s.groups {
+        if g.key == s.selected_key { return }
+    }
+    s.selected_key = ""
+}
+
+priv fn rebuild_groups(mut s: AppState) {
+    let groups = build_groups(s.snapshot, s.sort, s.desc, s.filter)
+    s.groups = groups
+    ensure_selected(mut s)
+}
+
+priv fn push_history(mut hist: Vec<f32>, value: f32) {
+    if hist.len() >= MAX_HISTORY {
+        let _ = try { hist.remove_copy(0)? } catch { std.NotFound { .. } => 0.0 }
+    }
+    hist.push(value)
+}
+
+priv fn sync_resource_histories(mut s: AppState) {
+    let nd = s.snapshot.disks.len()
+    while s.disk_histories.len() < nd { s.disk_histories.push(Vec.with_capacity<f32>(MAX_HISTORY)) }
+    s.disk_histories.truncate(nd)
+    for i in 0..nd {
+        let v = s.snapshot.disks[i].pct.to_f32()
+        push_history(mut s.disk_histories[i], v)
+    }
+    let nn = s.snapshot.nets.len()
+    while s.net_histories.len() < nn { s.net_histories.push(Vec.with_capacity<f32>(MAX_HISTORY)) }
+    s.net_histories.truncate(nn)
+    for i in 0..nn {
+        let v = (s.snapshot.nets[i].rx_kbps + s.snapshot.nets[i].tx_kbps).to_f32()
+        push_history(mut s.net_histories[i], v)
+    }
+    let nc = s.snapshot.core_pcts.len()
+    while s.core_histories.len() < nc { s.core_histories.push(Vec.with_capacity<f32>(MAX_HISTORY)) }
+    s.core_histories.truncate(nc)
+    for i in 0..nc {
+        let v = s.snapshot.core_pcts[i].to_f32()
+        push_history(mut s.core_histories[i], v)
+    }
+    let ng = s.snapshot.gpus.len()
+    while s.gpu_histories.len() < ng { s.gpu_histories.push(Vec.with_capacity<f32>(MAX_HISTORY)) }
+    s.gpu_histories.truncate(ng)
+    for i in 0..ng {
+        let v = s.snapshot.gpus[i].util_pct.to_f32()
+        push_history(mut s.gpu_histories[i], v)
+    }
+    match s.perf_selected {
+        .Disk(i) => if i >= nd { s.perf_selected = .Cpu },
+        .Net(i) => if i >= nn { s.perf_selected = .Cpu },
+        .Gpu(i) => if i >= ng { s.perf_selected = .Cpu },
+        _ => ()
+    }
+}
+
+priv fn refresh_data(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let snap = sample(mut s.sampler)
+    let groups = build_groups(snap, s.sort, s.desc, s.filter)
+    let cpu = snap.cpu_pct.to_f32()
+    let mem = mem_percent(snap)
+    s.snapshot = snap
+    s.groups = groups
+    push_history(mut s.cpu_history, cpu)
+    push_history(mut s.mem_history, mem)
+    sync_resource_histories(mut s)
+    ensure_selected(mut s)
+}
+
+priv fn selected_group(s: AppState) -> Option<ProcGroup> {
+    for g in s.groups {
+        if g.key == s.selected_key { return .Some(g.clone()) }
+    }
+    .None
+}
+
+priv fn find_group(s: AppState, key: str) -> Option<ProcGroup> {
+    for g in s.groups {
+        if g.key == key { return .Some(g.clone()) }
+    }
+    .None
+}
+
+priv fn open_end_dialog(mut s: AppState) {
+    match selected_group(s) {
+        .Some(g) => {
+            s.confirm_key = g.key
+            s.confirm_name = g.name
+        }
+        .None => s.message = "Select a process first",
+    }
+}
+
+priv fn end_selected(mut s: AppState) needs { std.sys.Process } {
+    if s.confirm_key.is_empty() { return }
+    let key = s.confirm_key
+    let name = s.confirm_name
+    match find_group(s, key) {
+        .Some(g) => {
+            let pids = g.pids.clone()
+            let count = pids.len()
+            let ok = 0u64
+            for pid in pids {
+                let sent = try { std.sys.Process.kill(pid, 15)?; true } catch { std.os.Errno { .. } => false }
+                if sent { ok += 1 }
+            }
+            if ok > 0 {
+                s.message = "Ended ${name} (${count})"
+            } else {
+                s.message = "Could not end ${name}"
+            }
+        }
+        .None => s.message = "${name} is no longer running",
+    }
+    s.confirm_key = ""
+    s.confirm_name = ""
+}
+
+priv fn init_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let sampler = Sampler.new()
+    let snap = sample(mut sampler)
+    let groups = build_groups(snap, .Name, false, "")
+    let cpu_history = Vec.with_capacity<f32>(MAX_HISTORY)
+    push_history(mut cpu_history, snap.cpu_pct.to_f32())
+    let mem_history = Vec.with_capacity<f32>(MAX_HISTORY)
+    push_history(mut mem_history, mem_percent(snap))
+    let state = AppState {
+        snapshot: snap,
+        sampler,
+        groups,
+        selected_key: "",
+        sort: .Name,
+        desc: false,
+        filter: "",
+        filter_open: false,
+        tab: .Processes,
+        cpu_history,
+        mem_history,
+        disk_histories: [],
+        net_histories: [],
+        core_histories: [],
+        gpu_histories: [],
+        perf_selected: .Cpu,
+        cpu_logical_view: false,
+        sidebar_open: false,
+        hover_tip: .None,
+        visible_tip: .None,
+        expanded_apps: [],
+        confirm_key: "",
+        confirm_name: "",
+        message: "",
+    }
+    sync_resource_histories(mut state)
+    state
+}
+
+priv fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match move msg {
+        .Tick => refresh_data(mut s),
+        .Refresh => {
+            refresh_data(mut s)
+            s.message = "Refreshed"
+        }
+        .SetTab(tab) => {
+            s.tab = tab
+            s.message = ""
+            s.hover_tip = .None
+            s.visible_tip = .None
+        }
+        .Select { key } => {
+            s.selected_key = move key
+            s.message = ""
+        }
+        .ToggleExpand { key } => {
+            let idx = 0u64
+            let found = false
+            while idx < s.expanded_apps.len() {
+                if s.expanded_apps[idx] == key {
+                    found = true
+                    break
+                }
+                idx += 1
+            }
+            if found {
+                let next = Vec.with_capacity<str>(s.expanded_apps.len())
+                let i = 0u64
+                for k in s.expanded_apps {
+                    if i != idx { next.push(k.clone()) }
+                    i += 1
+                }
+                s.expanded_apps = next
+            } else {
+                s.expanded_apps.push(move key)
+            }
+        }
+        .SortBy(key) => {
+            if s.sort == key {
+                s.desc = !s.desc
+            } else {
+                s.sort = key
+                s.desc = default_desc(key)
+            }
+            rebuild_groups(mut s)
+        }
+        .FilterChanged { text } => {
+            s.filter = move text
+            rebuild_groups(mut s)
+        }
+        .ClearFilter => {
+            s.filter = ""
+            rebuild_groups(mut s)
+        }
+        .ToggleFilter => {
+            s.filter_open = !s.filter_open
+            if !s.filter_open && s.filter.is_empty() { s.filter_open = false }
+        }
+        .RequestEndTask => open_end_dialog(mut s),
+        .ConfirmEndTask => end_selected(mut s),
+        .CancelEndTask => {
+            s.confirm_key = ""
+            s.confirm_name = ""
+        }
+        .RunNewTask => s.message = "Run new task is not implemented yet",
+        .EfficiencyMode => s.message = "Efficiency mode is not available on Linux",
+        .ViewMenu => s.message = "Sorted by ${sort_label(s.sort)}",
+        .Minimize => s.message = "Use your desktop to minimize",
+        .ToggleFullscreen => cmds.fullscreen(),
+        .Quit => cmds.quit(),
+        .SelectResource(res) => {
+            s.perf_selected = res
+            s.message = ""
+        }
+        .ToggleCpuLogical => s.cpu_logical_view = !s.cpu_logical_view
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+            s.hover_tip = .None
+            s.visible_tip = .None
+        }
+        .NavHover(tip) => {
+            let allow = tip is .Toggle || !s.sidebar_open
+            if allow && s.hover_tip != tip {
+                s.hover_tip = tip
+                s.visible_tip = .None
+                let delay = if tip is .Toggle && s.sidebar_open { std.time.millis(650) } else { std.time.millis(650) }
+                cmds.after(delay, Msg.NavTipShow(tip))
+            }
+        }
+        .NavLeave(tip) => {
+            if s.hover_tip == tip {
+                s.hover_tip = .None
+                s.visible_tip = .None
+            }
+        }
+        .NavTipShow(tip) => {
+            let allow = tip is .Toggle || !s.sidebar_open
+            if allow && s.hover_tip == tip { s.visible_tip = tip }
+        }
+        .FewerDetails => s.message = "Fewer details view is not implemented yet",
+        .OpenResourceMonitor => s.message = "Resource Monitor is not available on Linux",
+    }
+}
+
+// ---------------------------------------------------------------- palette / icons
+
+priv fn tab_label(tab: Tab) -> str {
+    match tab {
+        .Processes => "Processes"
+        .Performance => "Performance"
+        .AppHistory => "App history"
+        .StartupApps => "Startup apps"
+        .Users => "Users"
+        .Details => "Details"
+        .Services => "Services"
+        .Settings => "Settings"
+    }
+}
+
+priv fn tab_icon(tab: Tab) -> str {
+    match tab {
+        .Processes => "▤"
+        .Performance => "◔"
+        .AppHistory => "◷"
+        .StartupApps => "⇱"
+        .Users => "♙"
+        .Details => "☰"
+        .Services => "⚙"
+        .Settings => "⚙"
+    }
+}
+
+priv fn tab_key(tab: Tab) -> str {
+    match tab {
+        .Processes => "nav-processes"
+        .Performance => "nav-performance"
+        .AppHistory => "nav-app-history"
+        .StartupApps => "nav-startup-apps"
+        .Users => "nav-users"
+        .Details => "nav-details"
+        .Services => "nav-services"
+        .Settings => "nav-settings"
+    }
+}
+
+priv fn icon_color(name: str) -> ui.Color {
+    let h = 0u64
+    for i in 0..name.len() {
+        h = (h * 131u64 + name.byte(i).to_u64()) % 997u64
+    }
+    match h % 8u64 {
+        0 => ui.Color.from_rgb(0x0078d4u32, 1.0)
+        1 => ui.Color.from_rgb(0x8764b8u32, 1.0)
+        2 => ui.Color.from_rgb(0x038387u32, 1.0)
+        3 => ui.Color.from_rgb(0xc239b3u32, 1.0)
+        4 => ui.Color.from_rgb(0xd83b01u32, 1.0)
+        5 => ui.Color.from_rgb(0x498205u32, 1.0)
+        6 => ui.Color.from_rgb(0x5d5a58u32, 1.0)
+        _ => ui.Color.from_rgb(0x0078d4u32, 1.0)
+    }
+}
+
+priv fn initial_of(name: str) -> str {
+    if name.is_empty() { return "?" }
+    let cut = name.floor_char_boundary(1)
+    if cut == 0 { return "?" }
+    std.text.upper(name[0..cut])
+}
+
+priv fn shorten(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    if cut == 0 { return "…" }
+    "${s[0..cut]}…"
+}
+
+// ---------------------------------------------------------------- reusable widgets
+
+priv fn sidebar_width(s: AppState) -> f32 {
+    if s.sidebar_open { SIDEBAR_W } else { SIDEBAR_COLLAPSED_W }
+}
+
+priv fn sidebar_tip_text(s: AppState, tip: SidebarTip) -> str {
+    match tip {
+        .Toggle => if s.sidebar_open { "Collapse sidebar" } else { "Expand sidebar" }
+        .Tab(t) => match t {
+            .Processes => "Show Processes"
+            .Performance => "Show Performance"
+            .AppHistory => "Show App history"
+            .StartupApps => "Show Startup apps"
+            .Users => "Show Users"
+            .Details => "Show Details"
+            .Services => "Show Services"
+            .Settings => "Open Settings"
+        }
+        .None => ""
+    }
+}
+
+priv fn tab_index(tab: Tab) -> u64 {
+    match tab {
+        .Processes => 0
+        .Performance => 1
+        .AppHistory => 2
+        .StartupApps => 3
+        .Users => 4
+        .Details => 5
+        .Services => 6
+        .Settings => 7
+    }
+}
+
+priv fn sidebar_tip_top(s: AppState, tip: SidebarTip, vh: f32) -> f32 {
+    match tip {
+        .Toggle => 16.0
+        .Tab(.Settings) => if vh > 80.0 { vh - 46.0 } else { 20.0 }
+        .Tab(t) => 8.0 + 40.0 + 4.0 + tab_index(t).to_f32() * 44.0 + 8.0
+        .None => 0.0
+    }
+}
+
+priv fn nav_item(mut v: ui.View<Msg>, s: AppState, key: str, glyph: str, label: str, active: bool, tab: Tab, move msg: Msg) {
+    let collapsed = !s.sidebar_open
+    let tip = SidebarTip.Tab(tab)
+    let hovered_now = s.hover_tip == tip
+    let bg = if active { c_nav_active() } else { ui.Color.clear() }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(c_hover()), radius: 6.0 })
+    let bar_st = v.style(ui.Style { bg: .Some(c_accent()) })
+    let glyph_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(if active { c_accent() } else { c_muted() }) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c_text()) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: st, gap: 0.0, align: .Center }, |mut v| {
+        v.on_click(msg)
+        if active {
+            v.col("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar_st }, |mut v| { v.decorative() })
+        } else {
+            v.spacer("bar-gap", .Fixed { pt: 3.0 }, .Fill)
+        }
+        if collapsed {
+            v.spacer("grow-l", .Fill, .Fill)
+            v.text("glyph", glyph, glyph_st)
+            v.spacer("grow-r", .Fill, .Fill)
+        } else {
+            v.spacer("pad", .Fixed { pt: 13.0 }, .Fill)
+            v.text("glyph", glyph, glyph_st)
+            v.spacer("gap", .Fixed { pt: 12.0 }, .Fill)
+            v.text("label", label, label_st)
+        }
+    })
+    if collapsed {
+        v.on_input(|move e| {
+            match e.kind {
+                .Move => if hovered_now { .Pass } else { .Send(Msg.NavHover(tip)) }
+                .Leave => .Send(Msg.NavLeave(tip))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+priv fn sidebar_toggle(mut v: ui.View<Msg>, s: AppState) {
+    let collapsed = !s.sidebar_open
+    let tip = SidebarTip.Toggle
+    let hovered_now = s.hover_tip == tip
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c_hover()), radius: 6.0 })
+    let glyph_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    v.row("sidebar-toggle", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: st, gap: 0.0, align: .Center }, |mut v| {
+        v.on_click(Msg.ToggleSidebar)
+        if collapsed {
+            v.spacer("grow-l", .Fill, .Fill)
+            v.text("glyph", "☰", glyph_st)
+            v.spacer("grow-r", .Fill, .Fill)
+        } else {
+            v.spacer("pad", .Fixed { pt: 13.0 }, .Fill)
+            v.text("glyph", "☰", glyph_st)
+            v.spacer("grow", .Fill, .Fill)
+        }
+    })
+    v.on_input(|move e| {
+        match e.kind {
+            .Move => if hovered_now { .Pass } else { .Send(Msg.NavHover(tip)) }
+            .Leave => .Send(Msg.NavLeave(tip))
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let w = sidebar_width(s)
+    let side_pad = if s.sidebar_open { 0.0 } else { 4.0 }
+    let st = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(side_pad, 8.0) })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: st, gap: 4.0 }, |mut v| {
+        sidebar_toggle(mut v, s)
+        let tabs = Vec.with_capacity<Tab>(7)
+        tabs.push(.Processes)
+        tabs.push(.Performance)
+        tabs.push(.AppHistory)
+        tabs.push(.StartupApps)
+        tabs.push(.Users)
+        tabs.push(.Details)
+        tabs.push(.Services)
+        for tab in tabs {
+            nav_item(mut v, s, tab_key(tab), tab_icon(tab), tab_label(tab), s.tab == tab, tab, Msg.SetTab(tab))
+        }
+        v.spacer("side-push", .Fill, .Fill)
+        nav_item(mut v, s, tab_key(.Settings), tab_icon(.Settings), tab_label(.Settings), s.tab == .Settings, .Settings, Msg.SetTab(.Settings))
+    })
+}
+
+priv fn toolbar_button(mut v: ui.View<Msg>, key: str, glyph: str, label: str, enabled: bool, move msg: Msg) {
+    let fg = if enabled { c_text() } else { c_disabled() }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: if enabled { .Some(c_hover()) } else { .None }
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 7.0)
+    })
+    let g_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(fg) })
+    let l_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(fg) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, style: st, align: .Center, gap: 6.0 }, |mut v| {
+        if enabled { v.on_click(msg) }
+        if !glyph.is_empty() { v.text("g", glyph, g_st) }
+        if !label.is_empty() { v.text("l", label, l_st) }
+    })
+}
+
+priv fn heat_bg(norm: f32) -> ui.Color {
+    if !(norm > 0.0) { return ui.Color.from_rgb(0xffffffu32, 1.0) }
+    let n = std.f32.clamp(norm, 0.0, 1.0)
+    let t = std.f32.clamp(0.10 + n * 0.40, 0.0, 0.55)
+    ui.Color.mix_srgb(ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.from_rgb(0x55bcc8u32, 1.0), t)
+}
+
+priv fn metric_cell(mut v: ui.View<Msg>, key: str, width: f32, text: str, norm: f32) {
+    let st = v.style(ui.Style { bg: .Some(heat_bg(norm)), pad: ui.Insets.xy(10.0, 0.0) })
+    let ink = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Right), color: .Some(c_text()) })
+    v.col(key, ui.Box { w: .fixed(width), h: .Fill, style: st, align: .End, justify: .Center }, |mut v| {
+        v.text("v", text, ink)
+    })
+}
+
+priv fn metric_header(mut v: ui.View<Msg>, key: str, big: str, label: str, width: f32, active: bool, desc: bool, key_sort: SortKey) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c_hover()), pad: ui.Insets.xy(10.0, 4.0), radius: 4.0 })
+    let big_st = v.style(ui.Style { font: ui.Font.aligned(15.5, ui.FACE_REGULAR, .Right), color: .Some(c_text()) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Right), color: .Some(if active { c_text() } else { c_muted() }) })
+    let lbl: str = if active {
+        if desc { "${label} ↓" } else { "${label} ↑" }
+    } else {
+        "${label}"
+    }
+    v.col(key, ui.Box { w: .fixed(width), h: .Fill, style: st, align: .End, justify: .End, gap: 0.0 }, |mut v| {
+        v.on_click(Msg.SortBy(key_sort))
+        v.text("big", big, big_st)
+        v.text("label", lbl, lbl_st)
+    })
+}
+
+priv fn name_header(mut v: ui.View<Msg>, s: AppState) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c_hover()), pad: ui.Insets.xy(10.0, 4.0), radius: 4.0 })
+    let arrow_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(c_muted()) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(if s.sort == .Name { c_text() } else { c_muted() }) })
+    let arrow: str = if s.sort == .Name {
+        if s.desc { "⌄" } else { "⌃" }
+    } else {
+        " "
+    }
+    v.col("sort-name", ui.Box { w: .Fill, h: .Fill, style: st, justify: .End, align: .Start, gap: 2.0 }, |mut v| {
+        v.on_click(Msg.SortBy(.Name))
+        v.text_box("arrow", arrow, .Fill, .Hug, arrow_st)
+        v.text("label", "Name", lbl_st)
+    })
+}
+
+priv fn status_header(mut v: ui.View<Msg>) {
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    v.col("hdr-status", ui.Box { w: .fixed(W_STATUS), h: .Fill, pad: ui.Insets.xy(10.0, 4.0), justify: .End, align: .Start }, |mut v| {
+        v.text("label", "Status", lbl_st)
+    })
+}
+
+// ---------------------------------------------------------------- Processes view
+
+priv fn draw_process_icon(mut v: ui.View<Msg>, name: str, is_app: bool) {
+    let color = if is_app { icon_color(name) } else { ui.Color.from_rgb(0x5b8db8u32, 1.0) }
+    let st = v.style(ui.Style { bg: .Some(color), radius: 3.0 })
+    let ink = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center), color: .Some(ui.Color.from_rgb(0xffffffffu32, 1.0)) })
+    v.col("icon", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: st, align: .Center, justify: .Center }, |mut v| {
+        v.text("initial", initial_of(name), ink)
+    })
+}
+
+priv fn section_header(mut v: ui.View<Msg>, key: str, title: str) {
+    let st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(10.0, 6.0) })
+    let ink = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, style: st, align: .Center }, |mut v| {
+        v.text("title", title, ink)
+    })
+}
+
+priv fn is_expanded(s: AppState, key: str) -> bool {
+    for k in s.expanded_apps {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn draw_child_row(mut v: ui.View<Msg>, s: AppState, g: ProcGroup, p: ProcessInfo, name_w: f32) {
+    let row_st = v.style(ui.Style { bg: .Some(c_card_alt()), clip_children: true })
+    let sub_w = if name_w > 50.0 { name_w - 42.0 } else { 16.0 }
+    let name_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()), skip_text_measure: true })
+    let name_cell_st = v.style(ui.Style { clip_children: true })
+    let cmd = if p.command.is_empty() { p.name } else { p.command }
+    let cpu_pct = p.cpu_tenths.to_f32() / 10.0
+    let mem_mb = p.rss_kb.to_f32() / 1024.0
+    let cpu_norm = std.f32.clamp(cpu_pct / 15.0, 0.0, 1.0)
+    let mem_norm = std.f32.clamp(mem_mb / 2000.0, 0.0, 1.0)
+    let disk_norm = std.f32.clamp(p.disk_kbps.to_f32() / 1000.0, 0.0, 1.0)
+    v.row("sub-${g.key}-${p.pid}", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, style: row_st, gap: 0.0, align: .Start }, |mut v| {
+        v.col("sub-name-cell", ui.Box { w: .fixed(name_w), h: .Fill, style: name_cell_st, pad: ui.Insets { left: 30.0, right: 10.0, top: 0.0, bottom: 0.0 }, align: .Start, justify: .Center }, |mut v| {
+            v.text_box("sub-name", shorten(cmd, 60), .fixed(sub_w), .fixed(18.0), name_st)
+        })
+        v.col("sub-status-cell", ui.Box { w: .Fixed { pt: W_STATUS }, h: .Fill, pad: ui.Insets.xy(10.0, 0.0), align: .Start, justify: .Center }, |mut v| {
+            if p.state == "stopped" || p.state == "zombie" {
+                let st_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+                v.text("s", p.state, st_st)
+            }
+        })
+        metric_cell(mut v, "cpu", W_CPU, fmt_cpu_pct(p.cpu_tenths), cpu_norm)
+        metric_cell(mut v, "mem", W_MEM, fmt_mem_mb(p.rss_kb), mem_norm)
+        metric_cell(mut v, "disk", W_DISK, fmt_disk_rate(p.disk_kbps), disk_norm)
+        metric_cell(mut v, "net", W_NET, "0 Mbps", 0.0)
+    })
+}
+
+priv fn draw_group_row(mut v: ui.View<Msg>, s: AppState, g: ProcGroup, name_w: f32, name_text_w: f32) {
+    let is_sel = g.key == s.selected_key
+    let row_st = v.style(ui.Style {
+        bg: .Some(if is_sel { c_selected() } else { c_bg() })
+        hover_bg: .Some(if is_sel { c_selected_hover() } else { c_card_alt() })
+        clip_children: true
+    })
+    let name_cell_st = v.style(ui.Style { clip_children: true })
+    let name_ink = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c_text()), skip_text_measure: true })
+    let chevron_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(c_muted()) })
+    let status_ink = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let expanded = g.is_app && is_expanded(s, g.key)
+    let show_chevron = g.is_app && g.count > 1
+    let display_name: str = if expanded { "${g.name} (${g.count})" } else { "${g.name}" }
+    let status_text: str = if g.state == "stopped" { "Suspended" } else if g.state == "zombie" { "Zombie" } else { "" }
+    let cpu_pct = g.cpu_tenths.to_f32() / 10.0
+    let mem_mb = g.rss_kb.to_f32() / 1024.0
+    let cpu_norm = std.f32.clamp(cpu_pct / 15.0, 0.0, 1.0)
+    let mem_norm = std.f32.clamp(mem_mb / 2000.0, 0.0, 1.0)
+    let disk_norm = std.f32.clamp(g.disk_kbps.to_f32() / 1000.0, 0.0, 1.0)
+    let row_key = "grp-${g.key}"
+    let sel_key = g.key.clone()
+    v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: row_st, gap: 0.0, align: .Start }, |mut v| {
+        v.on_click(Msg.Select { key: sel_key })
+        v.row("name-cell", ui.Box { w: .fixed(name_w), h: .Fill, style: name_cell_st, pad: ui.Insets.xy(10.0, 0.0), gap: 8.0, align: .Center }, |mut v| {
+            if show_chevron {
+                let exp_key = g.key.clone()
+                let chev = if expanded { "⌄" } else { "›" }
+                v.row("expand", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                    v.on_click(Msg.ToggleExpand { key: exp_key })
+                    v.text("chevron", chev, chevron_st)
+                })
+            } else {
+                v.spacer("chevron-gap", .Fixed { pt: 10.0 }, .Fill)
+            }
+            draw_process_icon(mut v, g.name, g.is_app)
+            v.text_box("name", display_name, .fixed(name_text_w), .fixed(18.0), name_ink)
+        })
+        v.col("status-cell", ui.Box { w: .fixed(W_STATUS), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), align: .Start, justify: .Center }, |mut v| {
+            if !status_text.is_empty() { v.text("status", status_text, status_ink) }
+        })
+        metric_cell(mut v, "cpu", W_CPU, fmt_cpu_pct(g.cpu_tenths), cpu_norm)
+        metric_cell(mut v, "mem", W_MEM, fmt_mem_mb(g.rss_kb), mem_norm)
+        metric_cell(mut v, "disk", W_DISK, fmt_disk_rate(g.disk_kbps), disk_norm)
+        metric_cell(mut v, "net", W_NET, "0 Mbps", 0.0)
+    })
+}
+
+priv fn draw_processes(s: AppState, mut v: ui.View<Msg>, vw: f32) {
+    let snap = s.snapshot
+    let mem_pct = if snap.mem_total_kb > 0 { snap.mem_used_kb * 100 / snap.mem_total_kb } else { 0 }
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffffffu32, 1.0))
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 6.0)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(c_text())
+    })
+    let rule_st = v.style(ui.Style { bg: .Some(c_border()) })
+    let hdr_st = v.style(ui.Style { bg: .Some(c_bg()) })
+    let scroll_st = v.style(ui.Style { bg: .Some(c_bg()), clip_children: true })
+    let empty_ink = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let title_row_st = v.style(ui.Style { bg: .Some(c_bg()) })
+    let apps_n = count_groups(s.groups, true)
+    let bg_n = count_groups(s.groups, false)
+    let fixed_cols = W_STATUS + W_CPU + W_MEM + W_DISK + W_NET
+    let raw_name_w = vw - sidebar_width(s) - 49.0 - fixed_cols
+    let name_w = if raw_name_w > 70.0 { raw_name_w } else { 70.0 }
+    let name_text_w = if name_w > 68.0 { name_w - 64.0 } else { 12.0 }
+
+    v.col("processes", ui.Box { w: .Fill, h: .Fill, style: title_row_st, gap: 0.0 }, |mut v| {
+        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 8.0, align: .Center }, |mut v| {
+            v.text("title", "Processes", title_st)
+            v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+            if !s.message.is_empty() {
+                let msg_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+                v.text("message", s.message, msg_st)
+                v.spacer("msg-gap", .Fixed { pt: 6.0 }, .Fill)
+            }
+            if s.filter_open || !s.filter.is_empty() {
+                v.field("filter", "Filter processes", s.filter, ui.FieldSpec { w: .Fixed { pt: 210.0 }, h: .Fixed { pt: 30.0 }, style: field_st }) { move value =>
+                    Msg.FilterChanged { text: move value }
+                }
+                if !s.filter.is_empty() {
+                    toolbar_button(mut v, "clear-filter", "✕", "", true, Msg.ClearFilter)
+                }
+            }
+            toolbar_button(mut v, "run-new-task", "⊞", "Run new task", true, Msg.RunNewTask)
+            toolbar_button(mut v, "end-task", "⊘", "End task", s.selected_key.len() > 0, Msg.RequestEndTask)
+            toolbar_button(mut v, "efficiency", "◐", "Efficiency mode", false, Msg.EfficiencyMode)
+            toolbar_button(mut v, "view-menu", "", "View ⌄", true, Msg.ViewMenu)
+        })
+
+        // Column header with live system totals above metric labels.
+        v.row("table-header", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, style: hdr_st, gap: 0.0, align: .Start }, |mut v| {
+            name_header(mut v, s)
+            status_header(mut v)
+            metric_header(mut v, "sort-cpu", "${snap.cpu_pct}%", "CPU", W_CPU, s.sort == .Cpu, s.desc, .Cpu)
+            metric_header(mut v, "sort-mem", "${mem_pct}%", "Memory", W_MEM, s.sort == .Mem, s.desc, .Mem)
+            metric_header(mut v, "sort-disk", "${snap.disk_pct}%", "Disk", W_DISK, s.sort == .Disk, s.desc, .Disk)
+            metric_header(mut v, "sort-net", "0%", "Network", W_NET, s.sort == .Network, s.desc, .Network)
+        })
+        v.col("header-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut v| { v.decorative() })
+
+        v.scroll("proc-scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }, |mut v| {
+            if s.groups.is_empty() {
+                v.spacer("empty-top", .Fill, .Fixed { pt: 24.0 })
+                v.text("empty", "No processes match the current filter.", empty_ink)
+            } else {
+                if apps_n > 0 {
+                    section_header(mut v, "section-apps", "Apps (${apps_n})")
+                    for g in s.groups {
+                        if g.is_app {
+                            draw_group_row(mut v, s, g, name_w, name_text_w)
+                            if is_expanded(s, g.key) {
+                                for p in g.members {
+                                    draw_child_row(mut v, s, g, p, name_w)
+                                }
+                            }
+                        }
+                    }
+                }
+                if bg_n > 0 {
+                    section_header(mut v, "section-bg", "Background processes (${bg_n})")
+                    for g in s.groups {
+                        if !g.is_app { draw_group_row(mut v, s, g, name_w, name_text_w) }
+                    }
+                }
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------- Performance view (modern app style)
+
+struct ResourceTileText {
+    label: str
+    sub: str
+    value: str
+}
+
+struct GraphLabels {
+    top_left: str
+    top_right: str
+    bottom_left: str
+    bottom_right: str
+}
+
+priv fn max_hist(hist: Vec<f32>) -> f32 {
+    let m = 0.0
+    for v in hist {
+        if v > m { m = v }
+    }
+    m
+}
+
+priv fn draw_plot(mut v: ui.View<Msg>, key: str, width: f32, height: f32, hist: Vec<f32>, max_val: f32, ink: ui.Color, fill: ui.Color) {
+    let w = if width > 20.0 { width } else { 20.0 }
+    let h = if height > 20.0 { height } else { 20.0 }
+    let cap = if max_val > 0.0 { max_val } else { 100.0 }
+    v.canvas(key, ui.Size { w, h }, |mut c, _| {
+        let pad = 1.0
+        let x0 = pad
+        let x1 = w - pad
+        let y0 = pad
+        let y1 = h - pad
+        let plot_w = x1 - x0
+        let plot_h = y1 - y0
+        let grid = ui.canvas.StrokeStyle { width: 1.0, ink: c_graph_grid() }
+        for g in 1..6u64 {
+            let yy = y0 + plot_h * (g.to_f32() / 6.0)
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, yy), ui.canvas.Pt.new(x1, yy), grid)
+            let xx = x0 + plot_w * (g.to_f32() / 6.0)
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(xx, y0), ui.canvas.Pt.new(xx, y1), grid)
+        }
+        let n = hist.len()
+        if n == 0 { return }
+        let line_st = ui.canvas.StrokeStyle { width: 1.8, ink }
+        if n == 1 {
+            let val = std.f32.clamp(hist[0] / cap, 0.0, 1.0)
+            let yy = y0 + plot_h * (1.0 - val)
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, yy), ui.canvas.Pt.new(x1, yy), line_st)
+            return
+        }
+        let step = plot_w / (n - 1).to_f32()
+        let first_x = x0
+        for i in 0..(n - 1) {
+            let va = std.f32.clamp(hist[i] / cap, 0.0, 1.0)
+            let vb = std.f32.clamp(hist[i + 1] / cap, 0.0, 1.0)
+            let xa = first_x + step * i.to_f32()
+            let xb = xa + step
+            let ya = y0 + plot_h * (1.0 - va)
+            let yb = y0 + plot_h * (1.0 - vb)
+            ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xb, yb), ui.canvas.Pt.new(xb, y1), fill, 0u32)
+            ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xb, y1), ui.canvas.Pt.new(xa, y1), fill, 0u32)
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xb, yb), line_st)
+        }
+    })
+}
+
+priv fn draw_mini_graph(mut v: ui.View<Msg>, key: str, width: f32, height: f32, hist: Vec<f32>, max_val: f32, ink: ui.Color) {
+    let cap = if max_val > 0.0 { max_val } else { 100.0 }
+    v.canvas(key, ui.Size { w: width, h: height }, |mut c, _| {
+        let border_style = ui.canvas.StrokeStyle { width: 1.0, ink }
+        let x0 = 1.0
+        let y0 = 1.0
+        let x1 = width - 1.0
+        let y1 = height - 1.0
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), border_style)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), border_style)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), border_style)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), border_style)
+        let n = hist.len()
+        if n == 0 { return }
+        let pad = 4.0
+        let px0 = x0 + pad
+        let px1 = x1 - pad
+        let py0 = y0 + pad
+        let py1 = y1 - pad
+        let plot_w = px1 - px0
+        let plot_h = py1 - py0
+        let line_st = ui.canvas.StrokeStyle { width: 1.2, ink }
+        if n == 1 {
+            let va = std.f32.clamp(hist[0] / cap, 0.0, 1.0)
+            let ya = py0 + plot_h * (1.0 - va)
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(px0, ya), ui.canvas.Pt.new(px1, ya), line_st)
+            return
+        }
+        let step = plot_w / (n - 1).to_f32()
+        let first_x = px0
+        for i in 0..(n - 1) {
+            let va = std.f32.clamp(hist[i] / cap, 0.0, 1.0)
+            let vb = std.f32.clamp(hist[i + 1] / cap, 0.0, 1.0)
+            let xa = first_x + step * i.to_f32()
+            let xb = xa + step
+            let ya = py0 + plot_h * (1.0 - va)
+            let yb = py0 + plot_h * (1.0 - vb)
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xb, yb), line_st)
+        }
+    })
+}
+
+priv fn resource_tile(mut v: ui.View<Msg>, s: AppState, key: str, res: ResourceKind, text: ResourceTileText, hist: Vec<f32>, max_val: f32, ink: ui.Color) {
+    let selected = s.perf_selected == res
+    let tile_st = v.style(ui.Style {
+        bg: .Some(if selected { c_selected() } else { c_bg() })
+        hover_bg: .Some(if selected { c_selected_hover() } else { c_card_alt() })
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(c_text()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, style: tile_st, gap: 8.0, align: .Center }, |mut v| {
+        v.on_click(Msg.SelectResource(res))
+        draw_mini_graph(mut v, "mini", 58.0, 44.0, hist, max_val, ink)
+        v.col("tile-text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+            v.text("label", text.label, label_st)
+            if !text.sub.is_empty() { v.text("sub", text.sub, sub_st) }
+            v.text("value", text.value, val_st)
+        })
+    })
+}
+
+priv fn draw_resource_pane(s: AppState, mut v: ui.View<Msg>) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 8.0
+        pad: ui.Insets.all(4.0)
+    })
+    v.col("perf-resources", ui.Box { w: .Fixed { pt: RES_PANE_W }, h: .Fill, style: pane_st, gap: 0.0 }, |mut v| {
+        v.scroll("res-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+            let mem_pct = if s.snapshot.mem_total_kb > 0 { s.snapshot.mem_used_kb * 100 / s.snapshot.mem_total_kb } else { 0 }
+            resource_tile(
+                mut v, s, "res-cpu", .Cpu,
+                ResourceTileText { label: "CPU", sub: "", value: "${s.snapshot.cpu_pct}% ${fmt_ghz(s.snapshot.cur_mhz)}" },
+                s.cpu_history, 100.0, c_graph_blue(),
+            )
+            resource_tile(
+                mut v, s, "res-memory", .Memory,
+                ResourceTileText {
+                    label: "Memory",
+                    sub: "",
+                    value: "${fmt_gib(s.snapshot.mem_used_kb)}/${fmt_gib(s.snapshot.mem_total_kb)} GB (${mem_pct}%)",
+                },
+                s.mem_history, 100.0, c_mem_ink(),
+            )
+            let empty_hist: Vec<f32> = []
+            for i in 0..s.snapshot.gpus.len() {
+                let gname = shorten(s.snapshot.gpus[i].name, 18)
+                let util = s.snapshot.gpus[i].util_pct
+                let temp = s.snapshot.gpus[i].temp_c
+                let hist = if i < s.gpu_histories.len() { s.gpu_histories[i].clone() } else { empty_hist }
+                resource_tile(
+                    mut v, s, "res-gpu-${i}", .Gpu(i),
+                    ResourceTileText { label: "GPU ${i}", sub: gname, value: "${util}% ${temp}°C" },
+                    hist, 100.0, c_gpu_ink(),
+                )
+            }
+            for i in 0..s.snapshot.disks.len() {
+                let dname = s.snapshot.disks[i].name.clone()
+                let kind = if s.snapshot.disks[i].is_ssd { "SSD" } else { "HDD" }
+                let pct = s.snapshot.disks[i].pct
+                let hist = if i < s.disk_histories.len() { s.disk_histories[i].clone() } else { empty_hist }
+                resource_tile(
+                    mut v, s, "res-disk-${i}", .Disk(i),
+                    ResourceTileText { label: "Disk ${i} (${dname})", sub: kind, value: "${pct}%" },
+                    hist, 100.0, c_disk_green(),
+                )
+            }
+            for i in 0..s.snapshot.nets.len() {
+                let nname = s.snapshot.nets[i].name.clone()
+                let rx = s.snapshot.nets[i].rx_kbps
+                let tx = s.snapshot.nets[i].tx_kbps
+                let hist = if i < s.net_histories.len() { s.net_histories[i].clone() } else { empty_hist }
+                let cap = max_hist(hist)
+                let maxv = if cap > 100.0 { cap * 1.15 } else { 100.0 }
+                let link = if s.snapshot.nets[i].is_wifi { "Wi-Fi" } else { "Ethernet" }
+                resource_tile(
+                    mut v, s, "res-net-${i}", .Net(i),
+                    ResourceTileText { label: link, sub: nname, value: "S: ${fmt_kbps(tx)} R: ${fmt_kbps(rx)}" },
+                    hist, maxv, c_net_orange(),
+                )
+            }
+        })
+    })
+}
+
+priv fn draw_graph_box(mut v: ui.View<Msg>, key: str, width: f32, height: f32, hist: Vec<f32>, max_val: f32, ink: ui.Color, labels: GraphLabels) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_card_alt())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let fill = ink.with_alpha(0.18)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: box_st, gap: 2.0 }, |mut v| {
+        v.row("top-labels", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            v.text("l", labels.top_left, label_st)
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            v.text("r", labels.top_right, label_st)
+        })
+        draw_plot(mut v, "plot", width, height, hist, max_val, ink, fill)
+        v.row("bottom-labels", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            v.text("l", labels.bottom_left, label_st)
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            v.text("r", labels.bottom_right, label_st)
+        })
+    })
+}
+
+priv fn stat_block(mut v: ui.View<Msg>, key: str, width: f32, label: str, value: str, big: bool) {
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let val_st = if big {
+        v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_REGULAR), color: .Some(c_text()) })
+    } else {
+        v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(c_text()) })
+    }
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }, |mut v| {
+        v.text("label", label, lbl_st)
+        v.text("value", value, val_st)
+    })
+}
+
+priv fn kv_left(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let k_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let v_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_text()) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, gap: 0.0, align: .Center }, |mut v| {
+        v.col("k", ui.Box { w: .Fixed { pt: 132.0 }, h: .Hug }, |mut v| { v.text("t", label, k_st) })
+        v.text("v", value, v_st)
+    })
+}
+
+priv fn stats_two_col(mut v: ui.View<Msg>, right_w: f32, left_body: |mut ui.View<Msg>| -> (), right_body: |mut ui.View<Msg>| -> ()) {
+    if right_w >= 580.0 {
+        v.row("stats-row", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }, |mut v| {
+            v.col("stats-left", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 12.0 }, |mut v| { left_body(mut v) })
+            v.col("stats-right", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| { right_body(mut v) })
+        })
+    } else {
+        v.col("stats-stack", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+            v.col("stats-left", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| { left_body(mut v) })
+            v.col("stats-right", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| { right_body(mut v) })
+        })
+    }
+}
+
+priv fn draw_perf_header(mut v: ui.View<Msg>, title: str, right: str) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    let right_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    v.row("perf-title-row", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center }, |mut v| {
+        v.text("title", title, title_st)
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        v.text("right", right, right_st)
+    })
+}
+
+priv fn draw_cpu_header(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let model = s.snapshot.cpu_model
+    let btn_label = if s.cpu_logical_view { "Overall utilization" } else { "Logical processors" }
+    v.row("perf-title-row", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center }, |mut v| {
+        v.col("title-col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+            v.text("title", "CPU", title_st)
+            v.text("subtitle", shorten(if model.is_empty() { "Processor" } else { model }, 38), sub_st)
+        })
+        ui.kit.button(mut v, "cpu-mode-toggle", btn_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Light, Msg.ToggleCpuLogical)
+    })
+}
+
+priv fn draw_core_grid(s: AppState, mut v: ui.View<Msg>, right_w: f32) {
+    let n = s.snapshot.core_pcts.len()
+    let cols = 4u64
+    let gap = 8.0
+    let cell_w = if right_w > 80.0 { (right_w - gap * (cols - 1).to_f32()) / cols.to_f32() } else { 100.0 }
+    let plot_w = if cell_w > 18.0 { cell_w - 16.0 } else { 20.0 }
+    let cell_st = v.style(ui.Style {
+        bg: .Some(c_card_alt())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 6.0
+        pad: ui.Insets.all(6.0)
+    })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let pct_st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Right), color: .Some(c_text()) })
+    let empty_hist: Vec<f32> = []
+    v.scroll("core-scroll", ui.Box { w: .Fill, h: .Fixed { pt: 258.0 }, gap: 8.0 }, |mut v| {
+        let rows = (n + cols - 1) / cols
+        for r in 0..rows {
+            v.row("core-row-${r}", ui.Box { w: .Fill, h: .Hug, gap: gap }, |mut v| {
+                for c in 0..cols {
+                    let idx = r * cols + c
+                    if idx < n {
+                        let pct = s.snapshot.core_pcts[idx]
+                        let hist = if idx < s.core_histories.len() { s.core_histories[idx].clone() } else { empty_hist }
+                        v.col("core-${idx}", ui.Box { w: .Fixed { pt: cell_w }, h: .Hug, style: cell_st, gap: 2.0 }, |mut v| {
+                            v.row("core-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                                v.text("lbl", "CPU ${idx}", lbl_st)
+                                v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                                v.text("pct", "${pct}%", pct_st)
+                            })
+                            draw_plot(mut v, "core-plot", plot_w, 50.0, hist, 100.0, c_graph_blue(), c_graph_blue().with_alpha(0.18))
+                        })
+                    } else {
+                        v.spacer("empty-${c}", .Fixed { pt: cell_w }, .Fixed { pt: 1.0 })
+                    }
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_cpu_detail(s: AppState, mut v: ui.View<Msg>, right_w: f32) {
+    let graph_w = if right_w > 40.0 { right_w - 24.0 } else { 100.0 }
+    draw_cpu_header(s, mut v)
+    if s.cpu_logical_view {
+        draw_core_grid(s, mut v, right_w)
+    } else {
+        draw_graph_box(
+            mut v, "cpu-graph-box", graph_w, 182.0, s.cpu_history, 100.0, c_graph_blue(),
+            GraphLabels { top_left: "% Utilization", top_right: "100%", bottom_left: "60 seconds", bottom_right: "0" },
+        )
+    }
+    let total_thr = 0u64
+    for p in s.snapshot.procs { total_thr += p.threads }
+    let temp_text: str = if s.snapshot.cpu_temp_c > 0 { "${s.snapshot.cpu_temp_c}°C" } else { "N/A" }
+    let power_text: str = if s.snapshot.cpu_power_tenths > 0 { fmt_watts(s.snapshot.cpu_power_tenths) } else { "N/A" }
+    stats_two_col(mut v, right_w,
+        { mut v =>
+            v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                stat_block(mut v, "util", 85.0, "Utilization", "${s.snapshot.cpu_pct}%", true)
+                stat_block(mut v, "speed", 105.0, "Speed", fmt_ghz(s.snapshot.cur_mhz), true)
+                stat_block(mut v, "temp", 75.0, "Temp", temp_text, true)
+            })
+            v.row("row2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                stat_block(mut v, "procs", 80.0, "Processes", "${s.snapshot.procs.len()}", false)
+                stat_block(mut v, "thr", 80.0, "Threads", "${total_thr}", false)
+                stat_block(mut v, "handles", 90.0, "Handles", "${s.snapshot.handles}", false)
+            })
+            v.row("row3", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                stat_block(mut v, "uptime", 135.0, "Up time", fmt_uptime_clock(s.snapshot.uptime_secs), false)
+                stat_block(mut v, "load", 140.0, "Load avg", s.snapshot.load, false)
+            })
+        },
+        { mut v =>
+            kv_left(mut v, "k1", "Base speed:", s.snapshot.base_speed)
+            kv_left(mut v, "k2", "Sockets:", "${s.snapshot.sockets}")
+            kv_left(mut v, "k3", "Cores:", "${s.snapshot.physical_cores}")
+            kv_left(mut v, "k4", "Logical processors:", "${s.snapshot.cores}")
+            kv_left(mut v, "k5", "Virtualization:", s.snapshot.virtualization)
+            kv_left(mut v, "k6", "L1 cache:", s.snapshot.l1_cache)
+            kv_left(mut v, "k7", "L2 cache:", s.snapshot.l2_cache)
+            kv_left(mut v, "k8", "L3 cache:", s.snapshot.l3_cache)
+            kv_left(mut v, "k9", "Power:", power_text)
+        },
+    )
+}
+
+priv fn draw_memory_detail(s: AppState, mut v: ui.View<Msg>, right_w: f32) {
+    let graph_w = if right_w > 40.0 { right_w - 24.0 } else { 100.0 }
+    let total = s.snapshot.mem_total_kb
+    let used = s.snapshot.mem_used_kb
+    let avail = if total > used { total - used } else { 0 }
+    let pct = if total > 0 { used * 100 / total } else { 0 }
+    draw_perf_header(mut v, "Memory", "${fmt_gib(total)} GB")
+    draw_graph_box(
+        mut v, "mem-graph-box", graph_w, 182.0, s.mem_history, 100.0, c_mem_ink(),
+        GraphLabels { top_left: "Memory usage", top_right: "100%", bottom_left: "60 seconds", bottom_right: "0" },
+    )
+    stats_two_col(mut v, right_w,
+        { mut v =>
+            v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                stat_block(mut v, "inuse", 135.0, "In use", "${fmt_gib(used)} GB (${pct}%)", true)
+                stat_block(mut v, "avail", 135.0, "Available", "${fmt_gib(avail)} GB", true)
+            })
+            stat_block(mut v, "total", 270.0, "Total physical memory", "${fmt_gib(total)} GB", false)
+        },
+        { mut v =>
+            kv_left(mut v, "k1", "In use:", "${fmt_gib(used)} GB")
+            kv_left(mut v, "k2", "Available:", "${fmt_gib(avail)} GB")
+            kv_left(mut v, "k3", "Total:", "${fmt_gib(total)} GB")
+            kv_left(mut v, "k4", "Usage:", "${pct}%")
+        },
+    )
+}
+
+priv fn draw_disk_detail(s: AppState, mut v: ui.View<Msg>, right_w: f32, i: u64) {
+    let graph_w = if right_w > 40.0 { right_w - 24.0 } else { 100.0 }
+    if i >= s.snapshot.disks.len() { draw_cpu_detail(s, mut v, right_w); return }
+    let name = s.snapshot.disks[i].name.clone()
+    let model = s.snapshot.disks[i].model.clone()
+    let kind = if s.snapshot.disks[i].is_ssd { "SSD" } else { "HDD" }
+    let pct = s.snapshot.disks[i].pct
+    let read = s.snapshot.disks[i].read_kbps
+    let write = s.snapshot.disks[i].write_kbps
+    let size_kb = s.snapshot.disks[i].size_kb
+    let empty_hist: Vec<f32> = []
+    let hist = if i < s.disk_histories.len() { s.disk_histories[i].clone() } else { empty_hist }
+    draw_perf_header(mut v, "Disk ${i} (${name})", shorten(model, 28))
+    draw_graph_box(
+        mut v, "disk-graph-box", graph_w, 182.0, hist, 100.0, c_disk_green(),
+        GraphLabels { top_left: "Active time", top_right: "100%", bottom_left: "60 seconds", bottom_right: "0" },
+    )
+    stats_two_col(mut v, right_w,
+        { mut v =>
+            v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                stat_block(mut v, "active", 90.0, "Active time", "${pct}%", true)
+                stat_block(mut v, "read", 100.0, "Read", fmt_kbps(read), true)
+                stat_block(mut v, "write", 100.0, "Write", fmt_kbps(write), true)
+            })
+            stat_block(mut v, "cap", 240.0, "Capacity", "${fmt_gib(size_kb)} GB", false)
+        },
+        { mut v =>
+            kv_left(mut v, "k1", "Device:", name)
+            kv_left(mut v, "k2", "Type:", kind)
+            kv_left(mut v, "k3", "Model:", shorten(model, 28))
+            kv_left(mut v, "k4", "Capacity:", "${fmt_gib(size_kb)} GB")
+        },
+    )
+}
+
+priv fn draw_net_detail(s: AppState, mut v: ui.View<Msg>, right_w: f32, i: u64) {
+    let graph_w = if right_w > 40.0 { right_w - 24.0 } else { 100.0 }
+    if i >= s.snapshot.nets.len() { draw_cpu_detail(s, mut v, right_w); return }
+    let name = s.snapshot.nets[i].name.clone()
+    let rx = s.snapshot.nets[i].rx_kbps
+    let tx = s.snapshot.nets[i].tx_kbps
+    let empty_hist: Vec<f32> = []
+    let hist = if i < s.net_histories.len() { s.net_histories[i].clone() } else { empty_hist }
+    let m = max_hist(hist)
+    let cap = if m > 100.0 { m * 1.15 } else { 100.0 }
+    let top_right = fmt_kbps(cap.to_u64())
+    let link = if s.snapshot.nets[i].is_wifi { "Wi-Fi" } else { "Ethernet" }
+    draw_perf_header(mut v, "${link} (${name})", name)
+    draw_graph_box(
+        mut v, "net-graph-box", graph_w, 182.0, hist, cap, c_net_orange(),
+        GraphLabels { top_left: "Throughput", top_right: top_right, bottom_left: "60 seconds", bottom_right: "0" },
+    )
+    stats_two_col(mut v, right_w,
+        { mut v =>
+            v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                stat_block(mut v, "send", 135.0, "Send", fmt_kbps(tx), true)
+                stat_block(mut v, "recv", 135.0, "Receive", fmt_kbps(rx), true)
+            })
+        },
+        { mut v =>
+            kv_left(mut v, "k1", "Interface:", name)
+            kv_left(mut v, "k2", "Link:", link)
+            kv_left(mut v, "k3", "Send:", fmt_kbps(tx))
+            kv_left(mut v, "k4", "Receive:", fmt_kbps(rx))
+        },
+    )
+}
+
+priv fn draw_gpu_detail(s: AppState, mut v: ui.View<Msg>, right_w: f32, i: u64) {
+    let graph_w = if right_w > 40.0 { right_w - 24.0 } else { 100.0 }
+    if i >= s.snapshot.gpus.len() { draw_cpu_detail(s, mut v, right_w); return }
+    let name = s.snapshot.gpus[i].name.clone()
+    let util = s.snapshot.gpus[i].util_pct
+    let temp = s.snapshot.gpus[i].temp_c
+    let power_tenths = s.snapshot.gpus[i].power_tenths
+    let mem_util = s.snapshot.gpus[i].mem_util_pct
+    let mem_used = s.snapshot.gpus[i].mem_used_mb
+    let mem_total = s.snapshot.gpus[i].mem_total_mb
+    let clock = s.snapshot.gpus[i].clock_mhz
+    let mem_clock = s.snapshot.gpus[i].mem_clock_mhz
+    let pstate = s.snapshot.gpus[i].pstate.clone()
+    let enc = s.snapshot.gpus[i].enc_pct
+    let dec = s.snapshot.gpus[i].dec_pct
+    let empty_hist: Vec<f32> = []
+    let hist = if i < s.gpu_histories.len() { s.gpu_histories[i].clone() } else { empty_hist }
+    let power_text: str = if power_tenths > 0 { fmt_watts(power_tenths) } else { "N/A" }
+    draw_perf_header(mut v, "GPU ${i}", shorten(name, 32))
+    draw_graph_box(
+        mut v, "gpu-graph-box", graph_w, 182.0, hist, 100.0, c_gpu_ink(),
+        GraphLabels { top_left: "GPU utilization", top_right: "100%", bottom_left: "60 seconds", bottom_right: "0" },
+    )
+    stats_two_col(mut v, right_w,
+        { mut v =>
+            v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                stat_block(mut v, "util", 95.0, "GPU Utilization", "${util}%", true)
+                stat_block(mut v, "temp", 80.0, "Temperature", "${temp}°C", true)
+                stat_block(mut v, "power", 80.0, "Power", power_text, true)
+            })
+            v.row("row2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                stat_block(mut v, "clock", 95.0, "GPU clock", fmt_mhz(clock), false)
+                stat_block(mut v, "mclock", 95.0, "Memory clock", fmt_mhz(mem_clock), false)
+                stat_block(mut v, "pstate", 65.0, "P-state", pstate, false)
+            })
+            v.row("row3", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                stat_block(mut v, "enc", 80.0, "Encoder", "${enc}%", false)
+                stat_block(mut v, "dec", 80.0, "Decoder", "${dec}%", false)
+                stat_block(mut v, "memutil", 100.0, "VRAM Utilization", "${mem_util}%", false)
+            })
+        },
+        { mut v =>
+            kv_left(mut v, "k1", "Model:", shorten(name, 26))
+            kv_left(mut v, "k2", "VRAM used:", fmt_gpu_gib(mem_used))
+            kv_left(mut v, "k3", "VRAM total:", fmt_gpu_gib(mem_total))
+            kv_left(mut v, "k4", "Memory utilization:", "${mem_util}%")
+            kv_left(mut v, "k5", "Power:", power_text)
+            kv_left(mut v, "k6", "P-state:", pstate)
+            kv_left(mut v, "k7", "TX:", "N/A")
+            kv_left(mut v, "k8", "RX:", "N/A")
+        },
+    )
+}
+
+priv fn draw_perf_detail(s: AppState, mut v: ui.View<Msg>, right_w: f32) {
+    match s.perf_selected {
+        .Cpu => draw_cpu_detail(s, mut v, right_w),
+        .Memory => draw_memory_detail(s, mut v, right_w),
+        .Gpu(i) => draw_gpu_detail(s, mut v, right_w, i),
+        .Disk(i) => draw_disk_detail(s, mut v, right_w, i),
+        .Net(i) => draw_net_detail(s, mut v, right_w, i),
+    }
+}
+
+priv fn draw_performance(s: AppState, mut v: ui.View<Msg>, vw: f32) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let right_w = vw - sidebar_width(s) - 49.0 - RES_PANE_W - 12.0 - 8.0
+    v.col("performance", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+        v.row("perf-toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 10.0, align: .Center }, |mut v| {
+            v.text("title", "Performance", title_st)
+            v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+            v.text("hint", "Last 60 seconds · live /proc counters", hint_st)
+            ui.kit.button(mut v, "refresh-perf", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Light, Msg.Refresh)
+        })
+        v.row("perf-body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+            draw_resource_pane(s, mut v)
+            v.col("perf-detail", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+                v.scroll("perf-detail-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
+                    draw_perf_detail(s, mut v, right_w)
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------- dialog + root
+
+priv fn draw_end_dialog(s: AppState, mut v: ui.View<Msg>) {
+    let count = match find_group(s, s.confirm_key) {
+        .Some(g) => g.count,
+        .None => 1,
+    }
+    ui.kit.dialog(mut v, "end-task-dialog", !s.confirm_key.is_empty(), "End task", .Light, Msg.CancelEndTask, |mut v| {
+        let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c_text()) })
+        v.text("dialog-msg", "End ${s.confirm_name}? ${count} process(es) will be terminated.", body_st)
+        v.row("dialog-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "dialog-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, .Light, Msg.CancelEndTask)
+            ui.kit.button(mut v, "dialog-confirm", "End task", ui.kit.ButtonStyle { kind: .Danger }, .Light, Msg.ConfirmEndTask)
+        })
+    })
+}
+
+priv fn draw_placeholder(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
+    let title = tab_label(s.tab)
+    v.col("placeholder", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+        v.text("title", title, title_st)
+        v.text("note", "This view is outside the Processes + Performance milestone.", note_st)
+    })
+}
+
+priv fn draw_nav_toast(s: AppState, mut v: ui.View<Msg>, vh: f32) {
+    if s.visible_tip is .None { return }
+    let label = sidebar_tip_text(s, s.visible_tip)
+    if label.is_empty() { return }
+    let left = sidebar_width(s) + 10.0
+    let top = sidebar_tip_top(s, s.visible_tip, vh)
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets.xy(left, top)
+    })
+    let toast_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(ui.Color.from_rgb(0x1f1f1fu32, 0.96))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        shadow_blur: 10.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.25
+    })
+    let ink = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(0xffffffffu32, 1.0)) })
+    v.row("nav-toast-layer", ui.Box { w: .Fill, h: .Fill, style: layer_st, align: .Start, justify: .Start }, |mut v| {
+        v.row("nav-toast", ui.Box { w: .Hug, h: .Hug, style: toast_st, align: .Center }, |mut v| {
+            v.text("msg", label, ink)
+        })
+    })
+}
+
+priv fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let root_st = v.style(ui.Style { bg: .Some(c_bg()) })
+    let rule_st = v.style(ui.Style { bg: .Some(c_border()) })
+    let content_st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(24.0, 10.0) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            v.key(ui.KeyIn.F { n: 5u8 }, ui.Mods {}, Msg.Refresh)
+            v.key(ui.KeyIn.Delete, ui.Mods {}, Msg.RequestEndTask)
+            v.key(ui.KeyIn.Char { ch: '/' }, ui.Mods {}, Msg.ToggleFilter)
+            v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+                draw_sidebar(s, mut v)
+                v.col("side-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st }, |mut v| { v.decorative() })
+                v.col("content", ui.Box { w: .Fill, h: .Fill, style: content_st, gap: 0.0 }, |mut v| {
+                    match s.tab {
+                        .Processes => draw_processes(s, mut v, vw),
+                        .Performance => draw_performance(s, mut v, vw),
+                        _ => draw_placeholder(s, mut v),
+                    }
+                })
+            })
+        })
+        draw_nav_toast(s, mut v, vh)
+    })
+    if !s.confirm_key.is_empty() {
+        draw_end_dialog(s, mut v)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let state = init_state()
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while r.next(
+            mut state,
+            { _s, mut sh =>
+                sh.window_with(.Main, "Vitals", ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.app.Size.new(1120.0, 727.0)
+                        min: .Some(ui.app.Size.new(900.0, 620.0))
+                    }
+                    capacity: 8192
+                })
+                sh.every("refresh", std.time.millis(1000), Msg.Tick)
+            },
+            { _w, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+        ) {}
+        0u8
+    }
+}

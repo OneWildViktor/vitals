@@ -1,0 +1,1231 @@
+/// Linux `/proc` readers that turn kernel counters into task-manager snapshots.
+///
+/// This module is deliberately sync and service-explicit: every function that touches the
+/// filesystem needs `std.sys.Fs`, so tests can swap in `std.sys.MemFs`.
+namespace vitals
+
+/// Aggregate CPU counters read from the first `/proc/stat` line.
+@derive(Copy, Eq, Show)
+pub struct CpuTimes {
+    pub total: u64,
+    pub idle: u64,
+}
+
+/// Memory totals in KiB from `/proc/meminfo`.
+@derive(Copy, Eq, Show)
+pub struct MemInfo {
+    pub total_kb: u64,
+    pub available_kb: u64,
+}
+
+/// Fields parsed from one `/proc/<pid>/stat` line. `rss_pages` is in 4 KiB pages on x86_64.
+@derive(Copy, Eq, Show)
+pub struct ProcStat {
+    pub pid: u64,
+    pub ppid: u64,
+    pub utime: u64,
+    pub stime: u64,
+    pub threads: u64,
+    pub starttime: u64,
+    pub rss_pages: u64,
+}
+
+/// Resolved `.desktop` entry used to give GUI apps presentable names.
+pub struct DesktopEntry {
+    pub name: str,
+    pub keys: Vec<str>,
+}
+
+/// One process row shown in the table.
+pub struct ProcessInfo {
+    pub pid: u64,
+    pub ppid: u64,
+    pub name: str,
+    pub command: str,
+    pub state: str,
+    /// CPU use in tenths of a percent of total machine capacity (12 = 1.2%).
+    pub cpu_tenths: u64,
+    pub rss_kb: u64,
+    /// Memory use in tenths of a percent of total RAM (12 = 1.2%).
+    pub mem_tenths: u64,
+    pub threads: u64,
+    /// Disk throughput in KiB/s from `/proc/<pid>/io` deltas.
+    pub disk_kbps: u64,
+    /// True when the process carries a graphical session environment.
+    pub is_app: bool,
+    /// Presentable desktop-entry name when one matched, otherwise empty.
+    pub app_name: str,
+}
+
+/// One whole block device snapshot.
+pub struct DiskStat {
+    pub name: str,
+    pub model: str,
+    pub is_ssd: bool,
+    pub size_kb: u64,
+    pub pct: u64,
+    pub read_kbps: u64,
+    pub write_kbps: u64,
+}
+
+/// One non-loopback network interface snapshot.
+pub struct NetStat {
+    pub name: str,
+    pub is_wifi: bool,
+    pub rx_kbps: u64,
+    pub tx_kbps: u64,
+}
+
+/// One NVIDIA GPU snapshot (via nvidia-smi).
+pub struct GpuStat {
+    pub index: u64,
+    pub name: str,
+    pub temp_c: u64,
+    pub util_pct: u64,
+    pub mem_util_pct: u64,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub clock_mhz: u64,
+    pub mem_clock_mhz: u64,
+    pub power_tenths: u64,
+    pub pstate: str,
+    pub enc_pct: u64,
+    pub dec_pct: u64,
+}
+
+struct DiskPrev {
+    name: str,
+    io_ms: u64,
+    sectors_read: u64,
+    sectors_written: u64,
+}
+
+struct NetPrev {
+    name: str,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+/// A point-in-time view of the machine.
+pub struct Snapshot {
+    pub cpu_pct: u64,
+    pub cores: u64,
+    pub mem_total_kb: u64,
+    pub mem_used_kb: u64,
+    pub load: str,
+    pub uptime_secs: u64,
+    /// Busy percentage from `/proc/diskstats` across whole block devices.
+    pub disk_pct: u64,
+    pub cpu_model: str,
+    pub base_speed: str,
+    pub cur_mhz: u64,
+    pub sockets: u64,
+    pub physical_cores: u64,
+    pub virtualization: str,
+    pub l1_cache: str,
+    pub l2_cache: str,
+    pub l3_cache: str,
+    pub handles: u64,
+    pub cpu_temp_c: u64,
+    pub cpu_power_tenths: u64,
+    pub core_pcts: Vec<u64>,
+    pub gpus: Vec<GpuStat>,
+    pub disks: Vec<DiskStat>,
+    pub nets: Vec<NetStat>,
+    pub procs: Vec<ProcessInfo>,
+}
+
+/// Retained counters used to compute deltas between refreshes.
+pub struct Sampler {
+    has_prev: bool,
+    prev_total: u64,
+    prev_idle: u64,
+    prev_ticks: Map<u64, u64>,
+    prev_io: Map<u64, u64>,
+    prev_app: Map<u64, bool>,
+    prev_uptime_ms: u64,
+    prev_disk_ms: u64,
+    prev_disks: Vec<DiskPrev>,
+    prev_nets: Vec<NetPrev>,
+    prev_core_total: Vec<u64>,
+    prev_core_idle: Vec<u64>,
+    desktop_loaded: bool,
+    desktop_apps: Vec<DesktopEntry>,
+}
+
+pub fn Sampler.new() -> Sampler {
+    Sampler {
+        has_prev: false,
+        prev_total: 0,
+        prev_idle: 0,
+        prev_ticks: Map.new(),
+        prev_io: Map.new(),
+        prev_app: Map.new(),
+        prev_uptime_ms: 0,
+        prev_disk_ms: 0,
+        prev_disks: [],
+        prev_nets: [],
+        prev_core_total: [],
+        prev_core_idle: [],
+        desktop_loaded: false,
+        desktop_apps: [],
+    }
+}
+
+priv fn parse_count(s: str) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_cpu_stat_line(line: str) -> CpuTimes {
+    let total = 0u64
+    let idle = 0u64
+    let idx = 0u64
+    for tok in line.split(" ") {
+        if tok.len() == 0 { continue }
+        if idx > 0 {
+            let field = idx - 1
+            if field <= 7 {
+                let v = parse_count(tok)
+                total += v
+                if field == 3 || field == 4 { idle += v }
+            }
+        }
+        idx += 1
+    }
+    CpuTimes { total, idle }
+}
+
+/// Parses the aggregate `cpu` line of `/proc/stat`. Returns `.None` when the line is absent.
+pub fn parse_cpu_times(text: str) -> Option<CpuTimes> {
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let first = lines[0]
+    if !first.starts_with("cpu") { return .None }
+    let total = 0u64
+    let idle = 0u64
+    let idx = 0u64
+    for tok in first.split(" ") {
+        if tok.len() == 0 { continue }
+        if idx > 0 {
+            let field = idx - 1
+            if field <= 7 {
+                let v = parse_count(tok)
+                total += v
+                if field == 3 || field == 4 { idle += v }
+            }
+        }
+        idx += 1
+    }
+    .Some(CpuTimes { total, idle })
+}
+
+/// Parses every `cpuN` line of `/proc/stat` into per-logical-processor counters.
+pub fn parse_core_times(text: str) -> Vec<CpuTimes> {
+    let out = Vec.with_capacity<CpuTimes>(16)
+    for line in text.lines() {
+        if !line.starts_with("cpu") || line.starts_with("cpu ") { continue }
+        if line.len() < 4 { continue }
+        let c = line.byte(3)
+        if c < '0' || c > '9' { continue }
+        out.push(parse_cpu_stat_line(line))
+    }
+    out
+}
+
+/// Counts logical CPUs from the `cpuN` lines of `/proc/stat`.
+pub fn parse_core_count(text: str) -> u64 {
+    let n = 0
+    for line in text.lines() {
+        if line.starts_with("cpu") && !line.starts_with("cpu ") { n += 1 }
+    }
+    n
+}
+
+/// Parses `MemTotal` and `MemAvailable` from `/proc/meminfo`.
+pub fn parse_meminfo(text: str) -> MemInfo {
+    let total = 0
+    let avail = 0
+    for line in text.lines() {
+        if line.starts_with("MemTotal:") { total = parse_kb_line(line) }
+        if line.starts_with("MemAvailable:") { avail = parse_kb_line(line) }
+    }
+    MemInfo { total_kb: total, available_kb: avail }
+}
+
+priv fn parse_kb_line(line: str) -> u64 {
+    let fields = line.split(" ")
+    let idx = 0u64
+    for tok in fields {
+        if tok.len() > 0 {
+            if idx == 1 { return parse_count(tok) }
+            idx += 1
+        }
+    }
+    0
+}
+
+/// Parses the first token of `/proc/uptime` (integer seconds).
+pub fn parse_uptime(text: str) -> u64 {
+    for tok in text.trim().split(" ") {
+        if tok.len() > 0 {
+            let dot = try { tok.find(".")? } catch { std.NotFound { .. } => tok.len() }
+            return parse_count(tok[0..dot])
+        }
+    }
+    0
+}
+
+/// Parses `/proc/uptime` into milliseconds, keeping two fractional digits.
+pub fn parse_uptime_ms(text: str) -> u64 {
+    for tok in text.trim().split(" ") {
+        if tok.len() > 0 {
+            let dot = try { tok.find(".")? } catch { std.NotFound { .. } => tok.len() }
+            let secs = parse_count(tok[0..dot])
+            let frac = 0u64
+            if dot + 1 < tok.len() {
+                let end = if dot + 3 < tok.len() { dot + 3 } else { tok.len() }
+                let part = tok[dot + 1..end]
+                let digits = part.len()
+                let n = parse_count(part)
+                frac = if digits == 1 { n * 100 } else { n * 10 }
+            }
+            return secs * 1000 + frac
+        }
+    }
+    0
+}
+
+/// Parses the numeric value after the colon in a `key: value` `/proc` line.
+pub fn parse_after_colon(line: str) -> u64 {
+    let colon = try { line.find(":")? } catch { std.NotFound { .. } => return 0 }
+    parse_count(line[colon + 1..])
+}
+
+/// Sums `read_bytes` and `write_bytes` from `/proc/<pid>/io`.
+pub fn parse_proc_io(text: str) -> u64 {
+    let total = 0u64
+    for line in text.lines() {
+        if line.starts_with("read_bytes:") || line.starts_with("write_bytes:") {
+            total += parse_after_colon(line)
+        }
+    }
+    total
+}
+
+priv fn is_whole_disk(name: str) -> bool {
+    if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") { return false }
+    if name.starts_with("dm-") || name.starts_with("md") || name.starts_with("sr") || name.starts_with("fd") { return false }
+    if name.starts_with("nvme") { return !name.contains("p") }
+    if name.starts_with("xvd") { return name.len() == 4 }
+    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") { return name.len() == 3 }
+    false
+}
+
+/// Sums the I/O-time field (milliseconds) across whole block devices in `/proc/diskstats`.
+pub fn parse_disk_io_ms(text: str) -> u64 {
+    let total = 0u64
+    for line in text.lines() {
+        let whole = false
+        let idx = 0u64
+        for tok in line.split(" ") {
+            if tok.len() == 0 { continue }
+            if idx == 2 { whole = is_whole_disk(tok) }
+            if idx == 12 && whole { total += parse_count(tok) }
+            idx += 1
+        }
+    }
+    total
+}
+
+/// Whether a process maps a client graphics toolkit/display library (real GUI app, not a CLI
+/// process that merely inherited DISPLAY/WAYLAND_DISPLAY in its environment).
+pub fn parse_proc_graphics_maps(text: str) -> bool {
+    text.contains("libwayland-client") || text.contains("libX11.so") || text.contains("libxcb.so")
+        || text.contains("libgtk-") || text.contains("libQt") || text.contains("libSDL")
+        || text.contains("libvulkan") || text.contains("libGLX") || text.contains("libEGL")
+}
+
+/// Joins the first three space-separated fields of `/proc/loadavg`.
+pub fn parse_load(text: str) -> str {
+    let joined = ""
+    let idx = 0u64
+    for tok in text.trim().split(" ") {
+        if tok.len() > 0 {
+            if idx > 0 { joined.push(" ") }
+            joined.push(tok)
+            idx += 1
+            if idx >= 3 { break }
+        }
+    }
+    joined
+}
+
+/// Parses one `/proc/<pid>/stat` line. The process name lives between the first `(` and last `)`,
+/// so names containing spaces or parentheses survive.
+pub fn parse_proc_stat(text: str) -> Option<ProcStat> {
+    let line = text.trim()
+    let open = try { line.find("(")? } catch { std.NotFound { .. } => return .None }
+    let close = try { line.rfind(")")? } catch { std.NotFound { .. } => return .None }
+    if close <= open || close + 1 >= line.len() { return .None }
+    let head = line[0..open].trim()
+    let pid = parse_count(head)
+    let rest = line[close + 1..].trim()
+    // Fields after comm: 0=state, 1=ppid, 11=utime, 12=stime, 17=num_threads, 19=starttime, 21=rss.
+    let ppid = 0
+    let utime = 0
+    let stime = 0
+    let threads = 0
+    let starttime = 0
+    let rss = 0
+    let idx = 0u64
+    for tok in rest.split(" ") {
+        if tok.len() == 0 { continue }
+        match idx {
+            1 => ppid = parse_count(tok)
+            11 => utime = parse_count(tok)
+            12 => stime = parse_count(tok)
+            17 => threads = parse_count(tok)
+            19 => starttime = parse_count(tok)
+            21 => rss = parse_count(tok)
+            _ => ()
+        }
+        idx += 1
+    }
+    .Some(ProcStat {
+        pid,
+        ppid,
+        utime,
+        stime,
+        threads,
+        starttime,
+        rss_pages: rss,
+    })
+}
+
+/// Extracts the process state letter from `/proc/<pid>/stat`.
+pub fn parse_proc_state(text: str) -> str {
+    let line = text.trim()
+    let open = try { line.find("(")? } catch { std.NotFound { .. } => return "?" }
+    let close = try { line.rfind(")")? } catch { std.NotFound { .. } => return "?" }
+    if close <= open || close + 1 >= line.len() { return "?" }
+    let rest = line[close + 1..].trim()
+    for tok in rest.split(" ") {
+        if tok.len() > 0 {
+            let c = tok[0..1]
+            return c.clone()
+        }
+    }
+    "?"
+}
+
+priv fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fallback
+        std.Malformed { .. } => fallback
+    }
+}
+
+/// Process names and command lines are attacker-controlled: drop C0/C1 controls (including ESC)
+/// so nothing from `/proc` can inject terminal/control sequences into displayed text.
+priv fn sanitize_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 9u32 || c == 10u32 {
+            out.push(" ")
+        } else if c >= 0x20u32 && c != 0x7fu32 && !(c >= 0x80u32 && c <= 0x9fu32) {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn read_cmdline(pid: u64) -> str needs { std.sys.Fs } {
+    let empty: Vec<u8> = []
+    let bytes = try { std.sys.Fs.read("/proc/${pid}/cmdline")? } catch {
+        std.sys.IoError { .. } => empty
+    }
+    if bytes.is_empty() { return "" }
+    let lossy = std.text.from_utf8_lossy(bytes)
+    let joined = lossy.replace("\u{0}", " ")
+    let trimmed = joined.trim()
+    sanitize_text(trimmed)
+}
+
+priv fn read_io_bytes(pid: u64) -> u64 needs { std.sys.Fs } {
+    let text = read_text_or("/proc/${pid}/io", "")
+    parse_proc_io(text)
+}
+
+priv fn read_disk_io_ms() -> u64 needs { std.sys.Fs } {
+    parse_disk_io_ms(read_text_or("/proc/diskstats", ""))
+}
+
+priv fn is_system_gui_helper(comm: str) -> bool {
+    comm == "Xwayland" || comm == "Hyprland" || comm == "wireplumber" || comm == "pipewire"
+        || comm == "quickshell" || comm == "fcitx5" || comm == "hyprsunset"
+        || comm == "at-spi-bus-laun" || comm == "at-spi2-registr"
+        || comm == "xdg-desktop-por" || comm == "xdg-document-por"
+        || comm == "python3" || comm == "wl-paste" || comm == "wl-copy"
+        || comm == "pactl" || comm == "xdotool" || comm == "AppRun"
+        || comm == "dbus-daemon" || comm == "systemd" || comm == "Hyprland"
+}
+
+priv fn read_is_app(pid: u64) -> bool needs { std.sys.Fs } {
+    let comm = read_text_or("/proc/${pid}/comm", "").trim()
+    if is_system_gui_helper(comm) { return false }
+    let maps = read_text_or("/proc/${pid}/maps", "")
+    parse_proc_graphics_maps(maps)
+}
+
+/// Maps a process state letter to a short human label.
+pub fn state_label(state: str) -> str {
+    match state {
+        "R" => "running"
+        "S" => "sleep"
+        "D" => "disk"
+        "Z" => "zombie"
+        "T" | "t" => "stopped"
+        "I" => "idle"
+        "X" | "x" => "dead"
+        _ => "?"
+    }
+}
+
+priv fn parse_leading_u64(s: str) -> u64 {
+    let trimmed = s.trim()
+    let n = 0u64
+    let i = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { break }
+        n = n * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    n
+}
+
+priv fn parse_int_prefix(s: str) -> u64 {
+    let trimmed = s.trim()
+    let dot = try { trimmed.find(".")? } catch { std.NotFound { .. } => trimmed.len() }
+    parse_count(trimmed[0..dot])
+}
+
+priv fn parse_cache_kb(s: str) -> u64 {
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { return 0 }
+    if trimmed.ends_with("K") {
+        return parse_count(trimmed[0..trimmed.len() - 1])
+    }
+    if trimmed.ends_with("M") {
+        return parse_count(trimmed[0..trimmed.len() - 1]) * 1024
+    }
+    parse_count(trimmed)
+}
+
+priv fn cache_level_kb(level: u64) -> u64 needs { std.sys.Fs } {
+    let total = 0u64
+    let idx = 0u64
+    while idx < 8 {
+        let lvl_text = read_text_or("/sys/devices/system/cpu/cpu0/cache/index${idx}/level", "")
+        if parse_count(lvl_text) == level {
+            let sz = read_text_or("/sys/devices/system/cpu/cpu0/cache/index${idx}/size", "")
+            total += parse_cache_kb(sz)
+        }
+        idx += 1
+    }
+    total
+}
+
+priv fn fmt_cache_kb(kb: u64) -> str {
+    if kb == 0 { return "N/A" }
+    if kb >= 1024 {
+        let tenths = kb * 10 / 1024
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    "${kb} KB"
+}
+
+/// Formats a GPU memory amount in MiB as GiB with two decimals (`1.47 GiB`).
+pub fn fmt_gpu_gib(mb: u64) -> str {
+    let hundredths = mb * 100 / 1024
+    let frac = hundredths % 100
+    let frac_str = if frac < 10 { "0${frac}" } else { "${frac}" }
+    "${hundredths / 100}.${frac_str} GiB"
+}
+
+/// Formats tenths of a watt (`295` -> `29.5 W`).
+pub fn fmt_watts(tenths: u64) -> str {
+    "${tenths / 10}.${tenths % 10} W"
+}
+
+/// Formats a MHz value as MHz (`487 MHz`).
+pub fn fmt_mhz(mhz: u64) -> str {
+    "${mhz} MHz"
+}
+
+/// Formats a MHz value as GHz with two decimals (`1.26 GHz`).
+pub fn fmt_ghz(mhz: u64) -> str {
+    let hundredths = mhz / 10
+    "${hundredths / 100}.${(hundredths % 100) / 10}${hundredths % 10} GHz"
+}
+
+/// Formats an uptime as Windows Task Manager's `D:HH:MM:SS`.
+pub fn fmt_uptime_clock(secs: u64) -> str {
+    let days = secs / 86400
+    let hours = (secs % 86400) / 3600
+    let mins = (secs % 3600) / 60
+    let secs_r = secs % 60
+    let hh = if hours < 10 { "0${hours}" } else { "${hours}" }
+    let mm = if mins < 10 { "0${mins}" } else { "${mins}" }
+    let ss = if secs_r < 10 { "0${secs_r}" } else { "${secs_r}" }
+    "${days}:${hh}:${mm}:${ss}"
+}
+
+/// Formats a Kbps value compactly (`0 Kbps`, `8.0 Kbps`, `1.2 Mbps`).
+pub fn fmt_kbps(kbps: u64) -> str {
+    if kbps == 0 { return "0 Kbps" }
+    if kbps < 1000 { return "${kbps}.0 Kbps" }
+    let tenths = kbps / 100
+    "${tenths / 10}.${tenths % 10} Mbps"
+}
+
+priv fn desktop_norm(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if (lb >= 'a' && lb <= 'z') || (lb >= '0' && lb <= '9') {
+            out.push_byte(lb)
+        }
+    }
+    out
+}
+
+priv fn desktop_add_key(mut keys: Vec<str>, raw: str) {
+    let k = desktop_norm(raw)
+    if k.len() < 2 { return }
+    for existing in keys {
+        if existing == k { return }
+    }
+    keys.push(k)
+}
+
+priv fn desktop_basename(raw: str) -> str {
+    let s = raw.trim()
+    let cleaned = if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s[1..s.len()-1].clone() } else { s.clone() }
+    let slash = try { cleaned.rfind("/")? } catch { std.NotFound { .. } => return cleaned.clone() }
+    cleaned[slash + 1..].clone()
+}
+
+priv fn desktop_unescape(s: str) -> str {
+    let trimmed = s.trim()
+    let scalars = Vec.with_capacity<std.text.Char>(trimmed.len())
+    for c in trimmed.chars() { scalars.push(c) }
+    let out = ""
+    let i = 0u64
+    while i < scalars.len() {
+        let c = scalars[i]
+        if c == 92u32 && i + 1 < scalars.len() {
+            let n = scalars[i + 1]
+            if n == 115u32 || n == 110u32 || n == 116u32 {
+                std.text.push_scalar(mut out, 32u32)
+            } else {
+                std.text.push_scalar(mut out, n)
+            }
+            i += 2
+        } else {
+            std.text.push_scalar(mut out, c)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn desktop_exec_program(exec_value: str) -> str {
+    let trimmed = exec_value.trim()
+    let toks = trimmed.split(" ")
+    let idx = 0u64
+    let found = ""
+    for tok in toks {
+        if tok.len() == 0 { continue }
+        let t = tok.trim()
+        let is_env = desktop_norm(t) == "env"
+        let is_assign = t.contains("=")
+        if idx == 0 && is_env { idx += 1; continue }
+        if is_env || is_assign { idx += 1; continue }
+        found = desktop_basename(t)
+        break
+    }
+    found
+}
+
+/// Parses the `[Desktop Entry]` group of a `.desktop` file into a presentable name and keys.
+pub fn parse_desktop_entry(file_name: str, text: str) -> Option<DesktopEntry> {
+    let in_main = false
+    let name = ""
+    let exec_line = ""
+    let wm_class = ""
+    let try_exec = ""
+    let skip = false
+    let type_app = true
+    let type_seen = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() == 0 || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_main = line == "[Desktop Entry]"
+            continue
+        }
+        if !in_main { continue }
+        if line.starts_with("Name=") && name.is_empty() {
+            name = desktop_unescape(line[5..])
+        } else if line.starts_with("Exec=") && exec_line.is_empty() {
+            exec_line = line[5..].trim().clone()
+        } else if line.starts_with("StartupWMClass=") && wm_class.is_empty() {
+            wm_class = desktop_unescape(line[15..])
+        } else if line.starts_with("TryExec=") && try_exec.is_empty() {
+            try_exec = desktop_unescape(line[8..])
+        } else if line == "NoDisplay=true" || line == "Hidden=true" {
+            skip = true
+        } else if line.starts_with("Type=") {
+            type_seen = true
+            type_app = line == "Type=Application"
+        }
+    }
+    if skip || name.trim().is_empty() || (type_seen && !type_app) { return .None }
+    let keys = Vec.with_capacity<str>(8)
+    let fname = if file_name.ends_with(".desktop") { file_name[0..file_name.len() - 8] } else { file_name }
+    desktop_add_key(mut keys, fname)
+    if fname.contains(".") {
+        let dot = try { fname.rfind(".")? } catch { std.NotFound { .. } => fname.len() }
+        if dot + 1 < fname.len() { desktop_add_key(mut keys, fname[dot + 1..]) }
+    }
+    if !exec_line.is_empty() { desktop_add_key(mut keys, desktop_exec_program(exec_line)) }
+    if !try_exec.is_empty() { desktop_add_key(mut keys, desktop_basename(try_exec)) }
+    if !wm_class.is_empty() { desktop_add_key(mut keys, wm_class) }
+    if keys.is_empty() { return .None }
+    .Some(DesktopEntry { name: desktop_unescape(name), keys })
+}
+
+/// Resolves a process comm/cmdline to a `.desktop` Name when a matching entry exists.
+pub fn resolve_desktop_app(entries: Vec<DesktopEntry>, comm: str, command: str) -> str {
+    let cands = Vec.with_capacity<str>(3)
+    desktop_add_key(mut cands, comm)
+    let first = ""
+    for tok in command.trim().split(" ") {
+        if tok.len() > 0 { first = tok.clone(); break }
+    }
+    if first.len() > 0 { desktop_add_key(mut cands, desktop_basename(first)) }
+    // exact matches first
+    for e in entries {
+        for key in e.keys {
+            for cand in cands {
+                if cand == key { return e.name.clone() }
+            }
+        }
+    }
+    // prefix matches for names that differ slightly (e.g. localsend_app -> localsend)
+    for e in entries {
+        for key in e.keys {
+            if key.len() < 4 { continue }
+            for cand in cands {
+                if cand.len() >= 4 && (cand.starts_with(key) || key.starts_with(cand)) {
+                    return e.name.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn desktop_app_dir(dir: str, mut out: Vec<DesktopEntry>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            let none: Vec<std.sys.DirEntry> = []
+            none
+        }
+    }
+    for e in entries {
+        if !e.name.ends_with(".desktop") { continue }
+        let text = read_text_or("${dir}/${e.name}", "")
+        if text.len() == 0 { continue }
+        if parse_desktop_entry(e.name, text) is .Some(entry) { out.push(entry) }
+    }
+}
+
+priv fn load_desktop_apps() -> Vec<DesktopEntry> needs { std.sys.Fs, std.sys.Env } {
+    let dirs = Vec.with_capacity<str>(8)
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0 {
+        dirs.push("${home}/.local/share/applications")
+        dirs.push("${home}/.local/share/flatpak/exports/share/applications")
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg_home) {
+        let d = "${xdg_home}/applications"
+        dirs.push(d)
+    }
+    if std.sys.Env.var("XDG_DATA_DIRS") is .Some(xdg_dirs) {
+        for base in xdg_dirs.split(":") {
+            if base.len() > 0 { dirs.push("${base}/applications") }
+        }
+    } else {
+        dirs.push("/usr/local/share/applications")
+        dirs.push("/usr/share/applications")
+    }
+    dirs.push("/var/lib/flatpak/exports/share/applications")
+    let out = Vec.with_capacity<DesktopEntry>(80)
+    for dir in dirs {
+        desktop_app_dir(dir, mut out)
+    }
+    out
+}
+
+priv fn parse_tenths(s: str) -> u64 {
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { return 0 }
+    let dot = try { trimmed.find(".")? } catch { std.NotFound { .. } => return parse_count(trimmed) * 10 }
+    let whole = parse_count(trimmed[0..dot])
+    let frac = if dot + 1 < trimmed.len() {
+        let c = trimmed.byte(dot + 1)
+        if c >= '0' && c <= '9' { (c - '0').to_u64() } else { 0u64 }
+    } else { 0u64 }
+    whole * 10 + frac
+}
+
+/// Parses one nvidia-smi CSV row per GPU.
+pub fn parse_nvidia_smi(text: str) -> Vec<GpuStat> {
+    let gpus = Vec.with_capacity<GpuStat>(2)
+    let idx = 0u64
+    for line in text.lines() {
+        if line.trim().len() == 0 { continue }
+        let cols = line.split(", ")
+        let fields = Vec.with_capacity<str>(16)
+        for c in cols { fields.push(c.trim().clone()) }
+        if fields.len() < 12 { continue }
+        gpus.push(GpuStat {
+            index: idx,
+            name: sanitize_text(fields[0]),
+            temp_c: parse_count(fields[1]),
+            util_pct: parse_count(fields[2]),
+            mem_util_pct: parse_count(fields[3]),
+            mem_used_mb: parse_count(fields[4]),
+            mem_total_mb: parse_count(fields[5]),
+            clock_mhz: parse_count(fields[6]),
+            mem_clock_mhz: parse_count(fields[7]),
+            power_tenths: parse_tenths(fields[8]),
+            pstate: sanitize_text(fields[9]),
+            enc_pct: parse_count(fields[10]),
+            dec_pct: parse_count(fields[11]),
+        })
+        idx += 1
+    }
+    gpus
+}
+
+priv fn read_gpus() -> Vec<GpuStat> needs { std.sys.Process } {
+    let cmd = std.sys.command("nvidia-smi")
+    std.sys.arg(mut cmd, "--query-gpu=name,temperature.gpu,utilization.gpu,utilization.memory,memory.used,memory.total,clocks.current.sm,clocks.current.memory,power.draw,pstate,utilization.encoder,utilization.decoder")
+    std.sys.arg(mut cmd, "--format=csv,noheader,nounits")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return []
+        std.sys.Nonzero { .. } => return []
+    }
+    parse_nvidia_smi(out.stdout)
+}
+
+priv fn read_cpu_temp_c() -> u64 needs { std.sys.Fs } {
+    let i = 0u64
+    while i < 10 {
+        let name = read_text_or("/sys/class/hwmon/hwmon${i}/name", "")
+        if name.contains("k10temp") || name.contains("coretemp") || name.contains("zenpower") || name.contains("cpu_thermal") {
+            let raw = parse_count(read_text_or("/sys/class/hwmon/hwmon${i}/temp1_input", "0"))
+            if raw > 0 { return raw / 1000 }
+        }
+        i += 1
+    }
+    let tz = parse_count(read_text_or("/sys/class/thermal/thermal_zone0/temp", "0"))
+    if tz > 0 { tz / 1000 } else { 0 }
+}
+
+priv fn read_disks(disk_text: str, prev: Vec<DiskPrev>, elapsed_ms: u64) -> (Vec<DiskStat>, Vec<DiskPrev>) needs { std.sys.Fs } {
+    let stats = Vec.with_capacity<DiskStat>(4)
+    let next_prev = Vec.with_capacity<DiskPrev>(4)
+    for line in disk_text.lines() {
+        let name = ""
+        let io_ms = 0u64
+        let sectors_read = 0u64
+        let sectors_written = 0u64
+        let whole = false
+        let idx = 0u64
+        for tok in line.split(" ") {
+            if tok.len() == 0 { continue }
+            match idx {
+                2 => { name = tok.clone(); whole = is_whole_disk(tok) }
+                5 => sectors_read = parse_count(tok)
+                9 => sectors_written = parse_count(tok)
+                12 => io_ms = parse_count(tok)
+                _ => ()
+            }
+            idx += 1
+        }
+        if !whole || name.len() == 0 { continue }
+        let model_raw = read_text_or("/sys/block/${name}/device/model", "")
+        let model = if model_raw.trim().len() > 0 { sanitize_text(model_raw.trim()) } else { name.clone() }
+        let rot = parse_count(read_text_or("/sys/block/${name}/queue/rotational", "1"))
+        let sectors = parse_count(read_text_or("/sys/block/${name}/size", "0"))
+        let size_kb = sectors.saturating_mul(512) / 1024
+        let p_io = 0u64
+        let p_sr = 0u64
+        let p_sw = 0u64
+        let found = for p in prev {
+            if p.name == name {
+                p_io = p.io_ms
+                p_sr = p.sectors_read
+                p_sw = p.sectors_written
+                break true
+            }
+        } else { false }
+        let pct = if found && elapsed_ms > 0 && io_ms > p_io {
+            let v = (io_ms - p_io) * 100 / elapsed_ms
+            if v > 100 { 100 } else { v }
+        } else { 0 }
+        let read_kbps = if found && elapsed_ms > 0 && sectors_read > p_sr {
+            (sectors_read - p_sr).saturating_mul(512) * 1000 / elapsed_ms / 1024
+        } else { 0 }
+        let write_kbps = if found && elapsed_ms > 0 && sectors_written > p_sw {
+            (sectors_written - p_sw).saturating_mul(512) * 1000 / elapsed_ms / 1024
+        } else { 0 }
+        stats.push(DiskStat {
+            name: name.clone(),
+            model,
+            is_ssd: rot == 0,
+            size_kb,
+            pct,
+            read_kbps,
+            write_kbps,
+        })
+        next_prev.push(DiskPrev { name: name.clone(), io_ms, sectors_read, sectors_written })
+    }
+    (stats, next_prev)
+}
+
+priv fn read_nets(net_text: str, prev: Vec<NetPrev>, elapsed_ms: u64) -> (Vec<NetStat>, Vec<NetPrev>) needs { std.sys.Fs } {
+    let stats = Vec.with_capacity<NetStat>(4)
+    let next_prev = Vec.with_capacity<NetPrev>(4)
+    let line_idx = 0u64
+    for line in net_text.lines() {
+        line_idx += 1
+        if line_idx <= 2u64 { continue }
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+        let iface = line[0..colon].trim()
+        if iface.len() == 0 || iface == "lo" { continue }
+        let rest = line[colon + 1..].clone()
+        let rx_bytes = 0u64
+        let tx_bytes = 0u64
+        let idx = 0u64
+        for tok in rest.split(" ") {
+            if tok.len() == 0 { continue }
+            if idx == 0 { rx_bytes = parse_count(tok) }
+            if idx == 8 { tx_bytes = parse_count(tok) }
+            idx += 1
+        }
+        let p_rx = 0u64
+        let p_tx = 0u64
+        let found = for p in prev {
+            if p.name == iface {
+                p_rx = p.rx_bytes
+                p_tx = p.tx_bytes
+                break true
+            }
+        } else { false }
+        let rx_kbps = if found && elapsed_ms > 0 && rx_bytes > p_rx {
+            (rx_bytes - p_rx) * 8 / elapsed_ms
+        } else { 0 }
+        let tx_kbps = if found && elapsed_ms > 0 && tx_bytes > p_tx {
+            (tx_bytes - p_tx) * 8 / elapsed_ms
+        } else { 0 }
+        let uevent = read_text_or("/sys/class/net/${iface}/uevent", "")
+        let is_wifi = uevent.contains("DEVTYPE=wlan") || uevent.contains("DEVTYPE=wifi")
+        stats.push(NetStat { name: iface.clone(), is_wifi, rx_kbps, tx_kbps })
+        next_prev.push(NetPrev { name: iface.clone(), rx_bytes, tx_bytes })
+    }
+    (stats, next_prev)
+}
+
+priv fn read_cpuinfo_meta() -> (str, str, u64, u64, u64, str) needs { std.sys.Fs } {
+    let text = read_text_or("/proc/cpuinfo", "")
+    let model = ""
+    let flags = ""
+    let freq_sum = 0u64
+    let freq_count = 0u64
+    let cpu_cores = 0u64
+    let max_phys = 0u64
+    let saw_phys = false
+    for line in text.lines() {
+        if line.starts_with("model name") && model.len() == 0 { model = sanitize_text(line_after_colon(line)) }
+        else if line.starts_with("flags") && flags.len() == 0 { flags = line_after_colon(line) }
+        else if line.starts_with("cpu MHz") {
+            freq_sum += parse_int_prefix(line_after_colon(line))
+            freq_count += 1
+        } else if line.starts_with("cpu cores") && cpu_cores == 0 {
+            cpu_cores = parse_after_colon(line)
+        } else if line.starts_with("physical id") {
+            let v = parse_after_colon(line)
+            if v > max_phys { max_phys = v }
+            saw_phys = true
+        }
+    }
+    let cur_mhz = if freq_count > 0 { freq_sum / freq_count } else { 0 }
+    let sockets = if saw_phys { max_phys + 1 } else { 1 }
+    let cores = if cpu_cores > 0 { cpu_cores } else { 1 }
+    let phys_cores = sockets * cores
+    let virt = if flags.contains(" vmx") || flags.contains(" svm") { "Enabled" } else { "Disabled" }
+    (model, flags, cur_mhz, sockets, phys_cores, virt)
+}
+
+priv fn line_after_colon(line: str) -> str {
+    let colon = try { line.find(":")? } catch { std.NotFound { .. } => return "" }
+    line[colon + 1..].trim()
+}
+
+priv fn base_speed_text(model: str, cur_mhz: u64) -> str needs { std.sys.Fs } {
+    if model.contains("@") { return parse_base_speed(model, cur_mhz) }
+    let max_khz = parse_count(read_text_or("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "0"))
+    if max_khz > 0 { return fmt_ghz(max_khz / 1000) }
+    fmt_ghz(cur_mhz)
+}
+
+priv fn parse_base_speed(model: str, cur_mhz: u64) -> str {
+    let at = try { model.find("@")? } catch { std.NotFound { .. } => return fmt_ghz(cur_mhz) }
+    let tail = model[at + 1..].trim()
+    if tail.len() == 0 { return fmt_ghz(cur_mhz) }
+    if tail.ends_with("GHz") {
+        let num = tail[0..tail.len() - 3].trim()
+        return "${num} GHz"
+    }
+    tail.clone()
+}
+
+/// Reads `/proc` and computes CPU deltas against the previous call. On the very first call,
+/// per-process CPU is reported as 0 until two samples exist.
+pub fn sample(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !s.desktop_loaded {
+        s.desktop_apps = load_desktop_apps()
+        s.desktop_loaded = true
+    }
+    let desktop_apps = s.desktop_apps.clone()
+    let stat_text = read_text_or("/proc/stat", "")
+    let cpu_now = parse_cpu_times(stat_text) ?? CpuTimes { total: 0, idle: 0 }
+    let cores = parse_core_count(stat_text)
+    let mem = parse_meminfo(read_text_or("/proc/meminfo", ""))
+    let load = parse_load(read_text_or("/proc/loadavg", ""))
+    let uptime_text = read_text_or("/proc/uptime", "")
+    let uptime = parse_uptime(uptime_text)
+    let uptime_ms = parse_uptime_ms(uptime_text)
+
+    let elapsed_ms = if s.has_prev && uptime_ms > s.prev_uptime_ms { uptime_ms - s.prev_uptime_ms } else { 0 }
+    let disk_text = read_text_or("/proc/diskstats", "")
+    let disk_now_ms = parse_disk_io_ms(disk_text)
+    let disk_pct = if elapsed_ms > 0 && disk_now_ms > s.prev_disk_ms {
+        let busy = (disk_now_ms - s.prev_disk_ms) * 100 / elapsed_ms
+        if busy > 100 { 100 } else { busy }
+    } else {
+        0
+    }
+    let (disks, next_disks) = read_disks(disk_text, s.prev_disks, elapsed_ms)
+    let net_text = read_text_or("/proc/net/dev", "")
+    let (nets, next_nets) = read_nets(net_text, s.prev_nets, elapsed_ms)
+    let (cpu_model, _flags, cur_mhz, sockets, physical_cores, virtualization) = read_cpuinfo_meta()
+    let base_speed = base_speed_text(cpu_model, cur_mhz)
+    let l1_kb = cache_level_kb(1)
+    let l2_kb = cache_level_kb(2)
+    let l3_kb = cache_level_kb(3)
+    let l1_cache = fmt_cache_kb(l1_kb * physical_cores)
+    let l2_cache = fmt_cache_kb(l2_kb * physical_cores)
+    let l3_cache = fmt_cache_kb(l3_kb)
+    let handles = parse_leading_u64(read_text_or("/proc/sys/fs/file-nr", ""))
+
+    let delta_total = if cpu_now.total > s.prev_total { cpu_now.total - s.prev_total } else { 0 }
+    let delta_idle = if cpu_now.idle > s.prev_idle { cpu_now.idle - s.prev_idle } else { 0 }
+    let cpu_pct = if s.has_prev && delta_total > 0 {
+        let busy = if delta_total > delta_idle { delta_total - delta_idle } else { 0 }
+        busy * 100 / delta_total
+    } else {
+        0
+    }
+
+    let cores_now = parse_core_times(stat_text)
+    let core_pcts = Vec.with_capacity<u64>(cores_now.len())
+    let next_core_total = Vec.with_capacity<u64>(cores_now.len())
+    let next_core_idle = Vec.with_capacity<u64>(cores_now.len())
+    for ci in 0..cores_now.len() {
+        let ct = cores_now[ci]
+        let pct = if s.has_prev && ci < s.prev_core_total.len() && ct.total > s.prev_core_total[ci] {
+            let dt = ct.total - s.prev_core_total[ci]
+            let di = if ct.idle > s.prev_core_idle[ci] { ct.idle - s.prev_core_idle[ci] } else { 0 }
+            let busy = if dt > di { dt - di } else { 0 }
+            busy * 100 / dt
+        } else { 0 }
+        core_pcts.push(pct)
+        next_core_total.push(ct.total)
+        next_core_idle.push(ct.idle)
+    }
+    let cpu_temp_c = read_cpu_temp_c()
+    let gpus = read_gpus()
+
+    let procs = Vec.with_capacity<ProcessInfo>(128u64)
+    let next_ticks = Map.new<u64, u64>()
+    let next_io = Map.new<u64, u64>()
+    let next_app = Map.new<u64, bool>()
+    let entries = try { std.sys.Fs.list("/proc")? } catch {
+        std.sys.IoError { .. } => {
+            let none: Vec<std.sys.DirEntry> = []
+            none
+        }
+    }
+    for entry in entries {
+        let pid = parse_count(entry.name)
+        if pid == 0 { continue }
+        let stat_path = "/proc/${pid}/stat"
+        let stat_line = read_text_or(stat_path, "")
+        let .Some(p) = parse_proc_stat(stat_line) else { continue }
+        let state = parse_proc_state(stat_line)
+        let open = (try { stat_line.find("(")? } catch { std.NotFound { .. } => 0 }) + 1
+        let close = try { stat_line.rfind(")")? } catch { std.NotFound { .. } => 0 }
+        let name = if close > open && close <= stat_line.len() {
+            sanitize_text(stat_line[open..close])
+        } else {
+            ""
+        }
+        let ticks = p.utime + p.stime
+        let cpu_tenths = if s.has_prev && delta_total > 0 {
+            match s.prev_ticks.lookup(pid) {
+                .Some(prev) => {
+                    let dt = if ticks > prev { ticks - prev } else { 0 }
+                    dt * 1000 / delta_total
+                }
+                .None => 0
+            }
+        } else {
+            0
+        }
+        next_ticks.insert(pid, ticks)
+        let cmdline = read_cmdline(pid)
+        let command = if cmdline.len() > 0 { cmdline } else { name.clone() }
+        let rss_kb = p.rss_pages.saturating_mul(4)
+        let mem_tenths = if mem.total_kb > 0 { rss_kb * 1000 / mem.total_kb } else { 0 }
+        let io_now = read_io_bytes(pid)
+        let disk_kbps = if s.has_prev && elapsed_ms > 0 {
+            match s.prev_io.lookup(pid) {
+                .Some(prev) => {
+                    let db = if io_now > prev { io_now - prev } else { 0 }
+                    db * 1000 / elapsed_ms / 1024
+                }
+                .None => 0
+            }
+        } else {
+            0
+        }
+        next_io.insert(pid, io_now)
+        let is_app = match s.prev_app.lookup(pid) {
+            .Some(cached) => cached
+            .None => read_is_app(pid)
+        }
+        next_app.insert(pid, is_app)
+        let app_name = resolve_desktop_app(desktop_apps, name, command)
+        procs.push(ProcessInfo {
+            pid,
+            ppid: p.ppid,
+            name,
+            command,
+            state: state_label(state),
+            cpu_tenths,
+            rss_kb,
+            mem_tenths,
+            threads: p.threads,
+            disk_kbps,
+            is_app,
+            app_name,
+        })
+    }
+
+    s.prev_total = cpu_now.total
+    s.prev_idle = cpu_now.idle
+    s.prev_ticks = next_ticks
+    s.prev_io = next_io
+    s.prev_app = next_app
+    s.prev_uptime_ms = uptime_ms
+    s.prev_disk_ms = disk_now_ms
+    s.prev_disks = next_disks
+    s.prev_nets = next_nets
+    s.prev_core_total = next_core_total
+    s.prev_core_idle = next_core_idle
+    s.has_prev = true
+
+    let used = if mem.total_kb > mem.available_kb { mem.total_kb - mem.available_kb } else { 0 }
+    Snapshot {
+        cpu_pct,
+        cores,
+        mem_total_kb: mem.total_kb,
+        mem_used_kb: used,
+        load,
+        uptime_secs: uptime,
+        disk_pct,
+        cpu_model,
+        base_speed,
+        cur_mhz,
+        sockets,
+        physical_cores,
+        virtualization,
+        l1_cache,
+        l2_cache,
+        l3_cache,
+        handles,
+        cpu_temp_c,
+        cpu_power_tenths: 0,
+        core_pcts,
+        gpus,
+        disks,
+        nets,
+        procs,
+    }
+}
+
+/// Formats a KiB count as GiB with one decimal place.
+pub fn fmt_gib(kb: u64) -> str {
+    let tenths = kb * 10 / 1024 / 1024
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// Formats process memory as MB with one decimal and thousands separators (`1,812.5 MB`).
+pub fn fmt_mem_mb(kb: u64) -> str {
+    let tenths = kb * 10 / 1024
+    let whole = tenths / 10
+    let frac = tenths % 10
+    let digits = "${whole}"
+    let out = ""
+    let n = digits.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    "${out}.${frac} MB"
+}
+
+/// Formats CPU tenths with one decimal for non-zero values and `0%` for zero.
+pub fn fmt_cpu_pct(tenths: u64) -> str {
+    if tenths == 0 { return "0%" }
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+/// Formats a disk rate in KiB/s as MB/s with one decimal (`0 MB/s` at zero).
+pub fn fmt_disk_rate(kbps: u64) -> str {
+    if kbps == 0 { return "0 MB/s" }
+    let tenths = (kbps * 10 + 512) / 1024
+    if tenths == 0 { return "0 MB/s" }
+    "${tenths / 10}.${tenths % 10} MB/s"
+}
+
