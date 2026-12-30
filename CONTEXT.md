@@ -11,6 +11,7 @@ produces `./vitals`.
 | `src/` | [src/CONTEXT.md](src/CONTEXT.md) | Blood app, `/proc` sampling, and tests |
 | `scripts/` | [scripts/CONTEXT.md](scripts/CONTEXT.md) | Clang/wgpu toolchain staging and compiler wrapper |
 | `_shared/` | [_shared/CONTEXT.md](_shared/CONTEXT.md) | Stable engineering references, loaded by task only |
+| `assets/` | [assets/CONTEXT.md](assets/CONTEXT.md) | Vitals icon source (`icon.svg`) and 1024×1024 render (`icon.png`) |
 | `_tools/` | — | `links.py` checks documentation links and contract inputs |
 | `vendor/` | — | Pinned Blood `v0.0.25` workspace packages; do not modify |
 | `README.md` | — | One-line product description |

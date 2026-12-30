@@ -11,6 +11,7 @@ The workspace builds `./vitals`; source and tests live under `src/`.
 | `src/` | Blood app and tests; contract in `src/CONTEXT.md` |
 | `scripts/` | Native build wrapper and toolchain staging; contract in `scripts/CONTEXT.md` |
 | `_shared/` | Stable engineering references; index in `_shared/CONTEXT.md` |
+| `assets/` | Vitals app icon source and rendered PNG; contract in `assets/CONTEXT.md` |
 | `_tools/links.py` | Validates documentation links and contract input paths |
 | `vendor/` | Pinned Blood `v0.0.25` packages; do not edit |
 | `README.md` | One-line product description |
