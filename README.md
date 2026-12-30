@@ -1,4 +1,4 @@
-Vitals: a Task Manager clone written in Blood.
+Vitals: a Task Manager clone written in [Blood](https://github.com/anomalyco/blood).
 
 ![Expanded sidebar showing Processes navigation and grouped process list](screenshots/sidebar.png)
 
