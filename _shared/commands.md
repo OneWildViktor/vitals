@@ -10,10 +10,11 @@ Exact developer workflow for this workspace. Run every command from the workspac
 
 ## Process
 
-1. Put Blood on `PATH` and point native builds at the Clang wrapper:
+1. Put Blood on `PATH`, select the project's `v0.0.25` toolchain, and point native builds at the Clang wrapper:
 
    ```sh
    export PATH="$HOME/.blood/bin:$PATH"
+   export BLOOD_TOOLCHAIN=0.0.25
    export BLOOD_CC="$PWD/scripts/ui-clang"
    ```
 
@@ -53,7 +54,7 @@ check is clean, lint reports 0 findings, and build produces `./vitals`.
 
 - Linux needs Wayland or X11 and `pkg/ui` desktop development libraries (Wayland, XCB,
   xkbcommon, FreeType, HarfBuzz, Fontconfig).
-- Blood is pinned to `v0.0.25` (`~/.blood/bin/blood` on this machine).
+- This project targets Blood `v0.0.25` because its vendored `pkg/ui` packages are pinned to `v0.0.25`; the latest installed Blood is `v0.0.27` (`~/.blood/bin/blood`). `BLOOD_TOOLCHAIN=0.0.25` selects the compatible compiler for this workspace.
 - Clang 23 and unpacked wgpu-native v29 live under `$HOME/.local/clang` and
   `$HOME/.local/wgpu-native`; override with `BLOOD_CLANG` / `WGPU_NATIVE_PREFIX`.
 - Lint only our four files: workspace lint also scans `vendor/`. `blood test` exits 2 on zero matches.

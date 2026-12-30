@@ -22,6 +22,8 @@ Stable rules for `vendor/`, `workspace.blood`, `package.blood`, and `scripts/`. 
   or Blood rejects clang's depfile paths as outside the package root.
 - `package.blood` has `src: "src"`, `ffi: Ffi {}` and two workspace deps (`ui`, `ui.app`); local
   workspace deps cannot use `allow_callbacks`, so `blood_ui_live_relayout_cb` is omitted.
+- The pinned `vendor/` packages target Blood `v0.0.25`; set `BLOOD_TOOLCHAIN=0.0.25` as shown in
+  `commands.md` when building this workspace with a newer Blood default installed.
 - Do not run `blood pkg update`/`pkg lock` against `vendor/` without re-checking manifests;
   `package.lock` is empty.
 
