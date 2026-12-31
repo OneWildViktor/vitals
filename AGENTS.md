@@ -19,6 +19,7 @@ ownership, and model/effort policy.
 | `_tools/links.py` | Validates documentation links and contract input paths |
 | `vendor/` | Pinned Blood `v0.0.25` packages; do not edit |
 | `README.md` | Minimal product description, icon, and collapsed screenshots |
+| `CHANGELOG.md` | Dated public release history; current version lives in `package.blood` |
 
 ## Route by task
 
