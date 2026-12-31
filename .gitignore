@@ -10,3 +10,5 @@
 vendor/ui/.toolchain/
 
 /README.full.md
+
+/CONTEXT.md
